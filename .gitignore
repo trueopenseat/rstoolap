@@ -1,0 +1,14 @@
+# Build products
+src/Makevars
+src/*.o
+src/*.so
+src/*.dylib
+src/*.dll
+src/rust/target/
+src/rust/.cargo-home/
+
+# R
+.Rhistory
+.RData
+.Rproj.user/
+*.Rproj

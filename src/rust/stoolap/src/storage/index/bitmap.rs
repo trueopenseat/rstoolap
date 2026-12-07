@@ -1,0 +1,929 @@
+// Copyright 2025 Stoolap Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Bitmap Index implementation for low-cardinality columns
+//!
+//! This module provides a bitmap-based index optimized for columns with
+//! few distinct values (< 1000). Uses RoaringBitmap for compression.
+//!
+//! ## Performance characteristics:
+//! - INSERT: O(1)
+//! - DELETE: O(1)
+//! - FIND exact: O(1) bitmap lookup
+//! - AND/OR operations: O(n/64) bitwise operations
+//!
+//! ## When to use BitmapIndex:
+//! - BOOLEAN columns (only 2 values)
+//! - Status/state columns (pending, active, completed, etc.)
+//! - Category columns with few values
+//! - Any column with < 1000 distinct values
+//!
+//! ## When NOT to use BitmapIndex:
+//! - High-cardinality columns (use Hash or BTree)
+//! - Range queries on numeric data (use BTree)
+//! - Unique columns (use Hash or BTree)
+//!
+//! ## Key advantage:
+//! Multi-predicate queries (WHERE a = 1 AND b = 2 AND c = 3) can be
+//! answered with O(n/64) bitwise AND operations instead of O(n) scans.
+//!
+//! ## Implementation:
+//! Uses `roaring` crate (RoaringBitmap) - same as Lucene, Druid, Spark.
+//! Automatic compression: array for sparse, bitmap for dense, RLE for runs.
+
+use parking_lot::RwLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::Arc;
+
+use ahash::AHashMap;
+use roaring::RoaringTreemap;
+
+use crate::common::deadline::{Deadline, DeadlineSite, CHARGE_BEAT};
+use crate::common::CompactArc;
+use crate::core::{DataType, Error, IndexEntry, IndexType, Operator, Result, Value};
+use crate::storage::traits::Index;
+
+/// Bitmap Index for low-cardinality columns
+///
+/// Optimized for BOOLEAN, status, and category columns where the number
+/// of distinct values is small (< 1000).
+///
+/// ## Key features:
+/// - One RoaringBitmap per distinct value
+/// - O(n/64) AND/OR/NOT operations for multi-predicate queries
+/// - Automatic compression (array, bitmap, or RLE per 8KB chunk)
+/// - Thread-safe with RwLock
+///
+/// ## Memory efficiency:
+/// For 1M rows with 10 distinct values:
+/// - B-tree: ~80 MB
+/// - Bitmap: ~500KB - 2.5MB (30-160x savings)
+///
+/// ## Row ID Support:
+/// Uses RoaringTreemap, a BTreeMap of RoaringBitmaps over u64. A row id is
+/// kept with its sign bit flipped (`bit_of`), so every i64 fits and the
+/// bits iterate in row id order, negative ids first.
+pub struct BitmapIndex {
+    name: String,
+    table_name: String,
+    column_names: Vec<String>,
+    column_ids: Vec<i32>,
+    data_types: Vec<DataType>,
+    is_unique: bool,
+    /// What the index holds, shared with every object bound to its columns
+    data: Arc<BitmapData>,
+}
+
+/// A bitmap index's data and the state that changes with it
+pub struct BitmapData {
+    closed: AtomicBool,
+
+    /// One bitmap per distinct value
+    /// Maps `CompactArc<Value>` -> RoaringTreemap of row IDs (supports full u64 range)
+    /// Uses `CompactArc<Value>` keys for memory efficiency (8 bytes per key)
+    /// AHash for HashDoS resistance (user-controlled indexed values)
+    bitmaps: RwLock<AHashMap<CompactArc<Value>, RoaringTreemap>>,
+
+    /// Track cardinality for warnings
+    distinct_count: AtomicUsize,
+}
+
+impl std::ops::Deref for BitmapIndex {
+    type Target = BitmapData;
+
+    fn deref(&self) -> &BitmapData {
+        &self.data
+    }
+}
+
+/// The bit a row id is kept at: its sign bit flipped, which orders the bits
+/// as the ids
+#[inline]
+fn bit_of(row_id: i64) -> u64 {
+    (row_id as u64) ^ (1 << 63)
+}
+
+#[inline]
+fn row_of(bit: u64) -> i64 {
+    (bit ^ (1 << 63)) as i64
+}
+
+impl std::fmt::Debug for BitmapIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BitmapIndex")
+            .field("name", &self.name)
+            .field("table_name", &self.table_name)
+            .field("column_names", &self.column_names)
+            .field("column_ids", &self.column_ids)
+            .field("is_unique", &self.is_unique)
+            .field(
+                "distinct_count",
+                &self.distinct_count.load(AtomicOrdering::Relaxed),
+            )
+            .field("closed", &self.closed.load(AtomicOrdering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl BitmapIndex {
+    /// Create a new BitmapIndex
+    pub fn new(
+        name: String,
+        table_name: String,
+        column_names: Vec<String>,
+        column_ids: Vec<i32>,
+        data_types: Vec<DataType>,
+        is_unique: bool,
+    ) -> Self {
+        Self {
+            name,
+            table_name,
+            column_names,
+            column_ids,
+            data_types,
+            is_unique,
+            data: Arc::new(BitmapData {
+                closed: AtomicBool::new(false),
+                bitmaps: RwLock::new(AHashMap::default()),
+                distinct_count: AtomicUsize::new(0),
+            }),
+        }
+    }
+
+    /// Get the current cardinality (number of distinct values)
+    #[cfg(test)]
+    pub fn cardinality(&self) -> usize {
+        self.distinct_count.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Convert values to an CompactArc<Value> key
+    /// For single-column indexes, wraps the value in Arc
+    /// For multi-column indexes, creates a composite key
+    fn value_to_arc_key(&self, values: &[Value]) -> CompactArc<Value> {
+        CompactArc::new(Self::lookup_key(values).into_owned())
+    }
+
+    /// The key `values` are kept under: a single column's value as it is,
+    /// borrowed, so a lookup or removal by it allocates nothing
+    fn lookup_key(values: &[Value]) -> std::borrow::Cow<'_, Value> {
+        if values.len() == 1 {
+            std::borrow::Cow::Borrowed(&values[0])
+        } else {
+            // For multi-column bitmap index, create a composite key
+            // This is less common but supported
+            std::borrow::Cow::Owned(Value::Text(
+                values
+                    .iter()
+                    .map(|v| format!("{:?}", v))
+                    .collect::<Vec<_>>()
+                    .join("||")
+                    .into(),
+            ))
+        }
+    }
+
+    /// Slow path for multi-column indexes (rare case)
+    /// Creates composite key and handles add operation
+    #[cold]
+    fn add_multi_column_slow(
+        &self,
+        values: &[Value],
+        row_id_u64: u64,
+        mut bitmaps: parking_lot::RwLockWriteGuard<'_, AHashMap<CompactArc<Value>, RoaringTreemap>>,
+    ) -> Result<()> {
+        // Create composite key for multi-column lookup
+        let arc_key = self.value_to_arc_key(values);
+
+        // Check uniqueness constraint
+        if self.is_unique {
+            let has_null = values.iter().any(|v| v.is_null());
+            if !has_null && let Some(bitmap) = bitmaps.get(&arc_key) {
+                let existing_count = if bitmap.contains(row_id_u64) {
+                    bitmap.len() - 1
+                } else {
+                    bitmap.len()
+                };
+                if existing_count > 0 {
+                    return Err(Error::unique_constraint(
+                        &self.name,
+                        self.column_names.join(", "),
+                        values.to_vec(),
+                    ));
+                }
+            }
+        }
+
+        // Add to bitmap
+        let is_new_value = !bitmaps.contains_key(&arc_key);
+        let bitmap = bitmaps.entry(arc_key).or_default();
+        bitmap.insert(row_id_u64);
+
+        if is_new_value {
+            self.distinct_count.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+
+        Ok(())
+    }
+}
+
+impl Index for BitmapIndex {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn add(&self, values: &[Value], row_id: i64, _ref_id: i64) -> Result<()> {
+        if self.closed.load(AtomicOrdering::Acquire) {
+            return Err(Error::IndexClosed);
+        }
+
+        let row_id_u64 = bit_of(row_id);
+
+        let num_cols = self.column_ids.len();
+        if values.len() != num_cols {
+            return Err(Error::internal(format!(
+                "expected {} values, got {}",
+                num_cols,
+                values.len()
+            )));
+        }
+
+        // Acquire the write lock
+        let mut bitmaps = self.bitmaps.write();
+
+        // Build lookup key (for single-column, just the first value)
+        let lookup_value = if values.len() == 1 {
+            &values[0]
+        } else {
+            // For multi-column, we need to create a composite key for lookup
+            // This is less common but supported
+            return self.add_multi_column_slow(values, row_id_u64, bitmaps);
+        };
+
+        // Check uniqueness constraint (using Borrow trait for &Value lookup)
+        if self.is_unique
+            && !lookup_value.is_null()
+            && let Some(bitmap) = bitmaps.get(lookup_value)
+        {
+            // Check if there's already a row with this value (excluding current row)
+            let existing_count = if bitmap.contains(row_id_u64) {
+                bitmap.len() - 1
+            } else {
+                bitmap.len()
+            };
+            if existing_count > 0 {
+                return Err(Error::unique_constraint(
+                    &self.name,
+                    self.column_names.join(", "),
+                    vec![lookup_value.clone()],
+                ));
+            }
+        }
+
+        match bitmaps.get_mut(lookup_value) {
+            Some(bitmap) => {
+                bitmap.insert(row_id_u64);
+            }
+            None => {
+                let mut bitmap = RoaringTreemap::new();
+                bitmap.insert(row_id_u64);
+                bitmaps.insert(CompactArc::new(lookup_value.clone()), bitmap);
+                self.distinct_count.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn remove(&self, values: &[Value], row_id: i64, _ref_id: i64) -> Result<()> {
+        if self.closed.load(AtomicOrdering::Acquire) {
+            return Err(Error::IndexClosed);
+        }
+
+        let row_id_u64 = bit_of(row_id);
+
+        let key = Self::lookup_key(values);
+
+        let mut bitmaps = self.bitmaps.write();
+
+        // Remove from bitmap
+        if let Some(bitmap) = bitmaps.get_mut(&*key) {
+            bitmap.remove(row_id_u64);
+            if bitmap.is_empty() {
+                bitmaps.remove(&*key);
+                self.distinct_count.fetch_sub(1, AtomicOrdering::Relaxed);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Optimized batch add with single lock acquisition
+    fn add_batch_slice(&self, entries: &[(i64, &[Value])]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+
+        if self.closed.load(AtomicOrdering::Acquire) {
+            return Err(Error::IndexClosed);
+        }
+
+        let num_cols = self.column_ids.len();
+
+        // Acquire the write lock ONCE for entire batch
+        let mut bitmaps = self.bitmaps.write();
+
+        // PRE-CHECK PHASE: Validate all unique constraints BEFORE modifying anything
+        // This prevents partial batch execution on failure
+        if self.is_unique {
+            // Track keys seen in this batch for intra-batch duplicate detection
+            let mut batch_keys: AHashMap<CompactArc<Value>, i64> =
+                AHashMap::with_capacity(entries.len());
+
+            for &(row_id, values) in entries {
+                if values.len() != num_cols {
+                    continue;
+                }
+
+                // NULL values don't violate uniqueness
+                if values.iter().any(|v| v.is_null()) {
+                    continue;
+                }
+
+                let row_id_u64 = bit_of(row_id);
+                let arc_key = self.value_to_arc_key(values);
+
+                // Check intra-batch duplicates
+                if let Some(&existing_row_id) = batch_keys.get(&arc_key)
+                    && existing_row_id != row_id
+                {
+                    return Err(Error::unique_constraint(
+                        &self.name,
+                        self.column_names.join(", "),
+                        values.to_vec(),
+                    ));
+                }
+
+                // Check against existing index
+                if let Some(bitmap) = bitmaps.get(&arc_key) {
+                    let existing_count = if bitmap.contains(row_id_u64) {
+                        bitmap.len() - 1
+                    } else {
+                        bitmap.len()
+                    };
+                    if existing_count > 0 {
+                        return Err(Error::unique_constraint(
+                            &self.name,
+                            self.column_names.join(", "),
+                            values.to_vec(),
+                        ));
+                    }
+                }
+
+                batch_keys.insert(arc_key, row_id);
+            }
+        }
+
+        // MODIFICATION PHASE: All constraints checked, now safe to modify
+        for &(row_id, values) in entries {
+            let row_id_u64 = bit_of(row_id);
+
+            if values.len() != num_cols {
+                continue;
+            }
+
+            let arc_key = self.value_to_arc_key(values);
+            match bitmaps.get_mut(&arc_key) {
+                Some(bitmap) => {
+                    bitmap.insert(row_id_u64);
+                }
+                None => {
+                    let mut bitmap = RoaringTreemap::new();
+                    bitmap.insert(row_id_u64);
+                    bitmaps.insert(arc_key, bitmap);
+                    self.distinct_count.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Optimized batch remove with single lock acquisition
+    fn remove_batch_slice(&self, entries: &[(i64, &[Value])]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+
+        if self.closed.load(AtomicOrdering::Acquire) {
+            return Err(Error::IndexClosed);
+        }
+
+        // Acquire the write lock ONCE for entire batch
+        let mut bitmaps = self.bitmaps.write();
+
+        for &(row_id, values) in entries {
+            let row_id_u64 = bit_of(row_id);
+
+            let key = Self::lookup_key(values);
+
+            // Remove from bitmap
+            if let Some(bitmap) = bitmaps.get_mut(&*key) {
+                bitmap.remove(row_id_u64);
+                if bitmap.is_empty() {
+                    bitmaps.remove(&*key);
+                    self.distinct_count.fetch_sub(1, AtomicOrdering::Relaxed);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn column_ids(&self) -> &[i32] {
+        &self.column_ids
+    }
+
+    fn column_names(&self) -> &[String] {
+        &self.column_names
+    }
+
+    fn data_types(&self) -> &[DataType] {
+        &self.data_types
+    }
+
+    fn rebound(&self, column_names: &[String], column_ids: &[i32]) -> Arc<dyn Index> {
+        Arc::new(Self {
+            name: self.name.clone(),
+            table_name: self.table_name.clone(),
+            column_names: column_names.to_vec(),
+            column_ids: column_ids.to_vec(),
+            data_types: self.data_types.clone(),
+            is_unique: self.is_unique,
+            data: Arc::clone(&self.data),
+        })
+    }
+
+    fn index_type(&self) -> IndexType {
+        IndexType::Bitmap
+    }
+
+    fn is_unique(&self) -> bool {
+        self.is_unique
+    }
+
+    fn find(&self, values: &[Value]) -> Result<Vec<IndexEntry>> {
+        if self.closed.load(AtomicOrdering::Acquire) {
+            return Err(Error::IndexClosed);
+        }
+
+        if values.len() != self.column_ids.len() {
+            return Err(Error::internal(
+                "bitmap index requires exact match on all columns",
+            ));
+        }
+
+        // Intern value to get Arc key for lookup
+        let arc_key = self.value_to_arc_key(values);
+        let bitmaps = self.bitmaps.read();
+
+        if let Some(bitmap) = bitmaps.get(&arc_key) {
+            Ok(bitmap
+                .iter()
+                .map(|bit| IndexEntry {
+                    row_id: row_of(bit),
+                    ref_id: 0,
+                })
+                .collect())
+        } else {
+            Ok(vec![])
+        }
+    }
+
+    fn find_range(
+        &self,
+        _min: &[Value],
+        _max: &[Value],
+        _min_inclusive: bool,
+        _max_inclusive: bool,
+    ) -> Result<Vec<IndexEntry>> {
+        // Bitmap index doesn't efficiently support range queries
+        // For ordered values, we could iterate through bitmaps, but it's not optimal
+        Err(Error::internal(
+            "bitmap index does not efficiently support range queries; use btree index instead",
+        ))
+    }
+
+    fn find_with_operator(&self, op: Operator, values: &[Value]) -> Result<Vec<IndexEntry>> {
+        match op {
+            Operator::Eq => self.find(values),
+            _ => Err(Error::internal(format!(
+                "bitmap index only supports the = operator, not {:?}",
+                op
+            ))),
+        }
+    }
+
+    fn get_row_ids_equal_into(&self, values: &[Value], buffer: &mut Vec<i64>) {
+        if self.closed.load(AtomicOrdering::Acquire) {
+            return;
+        }
+
+        if values.len() != self.column_ids.len() {
+            return;
+        }
+
+        // Intern value to get Arc key for lookup
+        let arc_key = self.value_to_arc_key(values);
+        let bitmaps = self.bitmaps.read();
+
+        if let Some(bitmap) = bitmaps.get(&arc_key) {
+            // RoaringTreemap iteration is efficient
+            buffer.extend(bitmap.iter().map(row_of));
+        }
+    }
+
+    fn get_row_ids_in_into(
+        &self,
+        members: &mut dyn Iterator<Item = &Value>,
+        buffer: &mut Vec<i64>,
+    ) {
+        if self.closed.load(AtomicOrdering::Acquire) || self.column_ids.len() != 1 {
+            return;
+        }
+        let bitmaps = self.bitmaps.read();
+        let mut found: smallvec::SmallVec<[(*const RoaringTreemap, &RoaringTreemap); 16]> =
+            smallvec::SmallVec::new();
+        for value in members {
+            if let Some(bitmap) = bitmaps.get(value) {
+                found.push((bitmap, bitmap));
+            }
+        }
+        super::each_entry_once(&found, |bitmap| buffer.extend(bitmap.iter().map(row_of)));
+    }
+
+    fn get_row_ids_equal_capped_into(
+        &self,
+        values: &[Value],
+        max: usize,
+        buffer: &mut Vec<i64>,
+    ) -> Option<crate::storage::traits::CappedEqual> {
+        use crate::storage::traits::CappedEqual;
+        if self.closed.load(AtomicOrdering::Acquire) || values.len() != self.column_ids.len() {
+            return Some(CappedEqual::Copied);
+        }
+        let arc_key = self.value_to_arc_key(values);
+        let bitmaps = self.bitmaps.read();
+        let Some(bitmap) = bitmaps.get(&arc_key) else {
+            return Some(CappedEqual::Copied);
+        };
+        // The count is read before anything is appended, so an over-cap key
+        // costs one lookup and no copy
+        if bitmap.len() > max as u64 {
+            return Some(CappedEqual::OverCap);
+        }
+        buffer.extend(bitmap.iter().map(row_of));
+        Some(CappedEqual::Copied)
+    }
+
+    fn count_capped(
+        &self,
+        lower: std::ops::Bound<&Value>,
+        upper: std::ops::Bound<&Value>,
+        max: usize,
+    ) -> Option<usize> {
+        use std::ops::Bound;
+        let (Bound::Included(key), Bound::Included(high)) = (lower, upper) else {
+            return None;
+        };
+        if key != high || self.closed.load(AtomicOrdering::Acquire) || self.column_ids.len() != 1 {
+            return None;
+        }
+        let bitmaps = self.bitmaps.read();
+        let count = bitmaps.get(key).map_or(0, |bitmap| bitmap.len());
+        Some(
+            usize::try_from(count)
+                .unwrap_or(usize::MAX)
+                .min(max.saturating_add(1)),
+        )
+    }
+
+    fn get_row_ids_in_range_into(
+        &self,
+        _min_value: &[Value],
+        _max_value: &[Value],
+        _include_min: bool,
+        _include_max: bool,
+        _buffer: &mut Vec<i64>,
+    ) {
+        // Bitmap index doesn't support range queries efficiently - do nothing
+    }
+
+    fn get_all_values(&self, deadline: Deadline) -> Result<Option<Vec<Value>>> {
+        let bitmaps = self.bitmaps.read();
+        let mut values = Vec::with_capacity(bitmaps.len());
+        let mut keys = bitmaps.keys();
+        loop {
+            let before = values.len();
+            // Dereference CompactArc<Value> to clone inner Value
+            values.extend(keys.by_ref().take(CHARGE_BEAT).map(|arc| (**arc).clone()));
+            let read = values.len() - before;
+            deadline.charge(DeadlineSite::StorageRead, read)?;
+            if read < CHARGE_BEAT {
+                return Ok(Some(values));
+            }
+        }
+    }
+
+    fn distinct_keys_hint(&self) -> Option<usize> {
+        Some(self.bitmaps.read().len())
+    }
+
+    fn clear(&self) -> Result<()> {
+        self.bitmaps.write().clear();
+        self.distinct_count.store(0, AtomicOrdering::Relaxed);
+        Ok(())
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bitmap_index_basic() {
+        let index = BitmapIndex::new(
+            "idx_status".to_string(),
+            "orders".to_string(),
+            vec!["status".to_string()],
+            vec![1],
+            vec![DataType::Text],
+            false,
+        );
+
+        // Add entries
+        index.add(&[Value::Text("pending".into())], 1, 0).unwrap();
+        index.add(&[Value::Text("pending".into())], 2, 0).unwrap();
+        index.add(&[Value::Text("shipped".into())], 3, 0).unwrap();
+        index.add(&[Value::Text("shipped".into())], 4, 0).unwrap();
+        index.add(&[Value::Text("delivered".into())], 5, 0).unwrap();
+
+        // Check cardinality
+        assert_eq!(index.cardinality(), 3);
+
+        // Find by status
+        let results = index.find(&[Value::Text("pending".into())]).unwrap();
+        assert_eq!(results.len(), 2);
+
+        let results = index.find(&[Value::Text("shipped".into())]).unwrap();
+        assert_eq!(results.len(), 2);
+
+        let results = index.find(&[Value::Text("delivered".into())]).unwrap();
+        assert_eq!(results.len(), 1);
+    }
+
+    #[test]
+    fn test_bitmap_index_boolean() {
+        let index = BitmapIndex::new(
+            "idx_active".to_string(),
+            "users".to_string(),
+            vec!["active".to_string()],
+            vec![1],
+            vec![DataType::Boolean],
+            false,
+        );
+
+        // Add boolean values
+        index.add(&[Value::Boolean(true)], 1, 0).unwrap();
+        index.add(&[Value::Boolean(true)], 2, 0).unwrap();
+        index.add(&[Value::Boolean(true)], 3, 0).unwrap();
+        index.add(&[Value::Boolean(false)], 4, 0).unwrap();
+        index.add(&[Value::Boolean(false)], 5, 0).unwrap();
+
+        // Only 2 distinct values
+        assert_eq!(index.cardinality(), 2);
+
+        let active = index.find(&[Value::Boolean(true)]).unwrap();
+        assert_eq!(active.len(), 3);
+
+        let inactive = index.find(&[Value::Boolean(false)]).unwrap();
+        assert_eq!(inactive.len(), 2);
+    }
+
+    #[test]
+    fn test_bitmap_index_remove() {
+        let index = BitmapIndex::new(
+            "idx_status".to_string(),
+            "orders".to_string(),
+            vec!["status".to_string()],
+            vec![1],
+            vec![DataType::Text],
+            false,
+        );
+
+        index.add(&[Value::Text("pending".into())], 1, 0).unwrap();
+        index.add(&[Value::Text("pending".into())], 2, 0).unwrap();
+
+        assert_eq!(index.cardinality(), 1);
+
+        // Remove one
+        index
+            .remove(&[Value::Text("pending".into())], 1, 0)
+            .unwrap();
+
+        let results = index.find(&[Value::Text("pending".into())]).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].row_id, 2);
+
+        // Remove last one - cardinality should decrease
+        index
+            .remove(&[Value::Text("pending".into())], 2, 0)
+            .unwrap();
+        assert_eq!(index.cardinality(), 0);
+    }
+
+    #[test]
+    fn test_bitmap_index_update() {
+        let index = BitmapIndex::new(
+            "idx_status".to_string(),
+            "orders".to_string(),
+            vec!["status".to_string()],
+            vec![1],
+            vec![DataType::Text],
+            false,
+        );
+
+        // Initial value
+        index.add(&[Value::Text("pending".into())], 1, 0).unwrap();
+        assert_eq!(index.cardinality(), 1);
+
+        // Update to new value: the old key leaves, the new one comes
+        index
+            .remove(&[Value::Text("pending".into())], 1, 0)
+            .unwrap();
+        index.add(&[Value::Text("shipped".into())], 1, 0).unwrap();
+        assert_eq!(index.cardinality(), 1); // Old empty bitmap removed
+
+        // Old value should be gone
+        let pending = index.find(&[Value::Text("pending".into())]).unwrap();
+        assert!(pending.is_empty());
+
+        // New value should be found
+        let shipped = index.find(&[Value::Text("shipped".into())]).unwrap();
+        assert_eq!(shipped.len(), 1);
+        assert_eq!(shipped[0].row_id, 1);
+    }
+
+    #[test]
+    fn test_bitmap_index_not_equal_is_an_error() {
+        let index = BitmapIndex::new(
+            "idx_status".to_string(),
+            "orders".to_string(),
+            vec!["status".to_string()],
+            vec![1],
+            vec![DataType::Text],
+            false,
+        );
+
+        index.add(&[Value::Text("pending".into())], 1, 0).unwrap();
+        index.add(&[Value::Text("shipped".into())], 2, 0).unwrap();
+        index.add(&[Value::Text("delivered".into())], 3, 0).unwrap();
+
+        assert!(index
+            .find_with_operator(Operator::Ne, &[Value::Text("pending".into())])
+            .is_err());
+    }
+
+    #[test]
+    fn test_bitmap_index_null_handling() {
+        let index = BitmapIndex::new(
+            "idx_status".to_string(),
+            "orders".to_string(),
+            vec!["status".to_string()],
+            vec![1],
+            vec![DataType::Text],
+            false,
+        );
+
+        index.add(&[Value::Null(DataType::Text)], 1, 0).unwrap();
+        index.add(&[Value::Null(DataType::Text)], 2, 0).unwrap();
+        index.add(&[Value::Text("active".into())], 3, 0).unwrap();
+
+        let nulls = index.find(&[Value::Null(DataType::Text)]).unwrap();
+        assert_eq!(nulls.len(), 2);
+    }
+
+    #[test]
+    fn test_bitmap_index_unique_constraint() {
+        let index = BitmapIndex::new(
+            "idx_status_unique".to_string(),
+            "orders".to_string(),
+            vec!["status".to_string()],
+            vec![1],
+            vec![DataType::Text],
+            true, // unique
+        );
+
+        index.add(&[Value::Text("pending".into())], 1, 0).unwrap();
+
+        // Try to add duplicate - should fail
+        let result = index.add(&[Value::Text("pending".into())], 2, 0);
+        assert!(result.is_err());
+
+        // NULL doesn't violate uniqueness
+        index.add(&[Value::Null(DataType::Text)], 3, 0).unwrap();
+        index.add(&[Value::Null(DataType::Text)], 4, 0).unwrap();
+    }
+
+    #[test]
+    fn test_bitmap_index_large_row_ids() {
+        // Test that bitmap index correctly handles row IDs > u32::MAX
+        // This uses RoaringTreemap (64-bit) instead of RoaringBitmap (32-bit)
+        let index = BitmapIndex::new(
+            "idx_status".to_string(),
+            "orders".to_string(),
+            vec!["status".to_string()],
+            vec![1],
+            vec![DataType::Text],
+            false,
+        );
+
+        // Use row IDs beyond u32::MAX
+        let large_row_id_1: i64 = (u32::MAX as i64) + 1; // 4,294,967,296
+        let large_row_id_2: i64 = (u32::MAX as i64) + 1000; // 4,294,968,295
+        let large_row_id_3: i64 = i64::MAX / 2; // Very large value
+
+        index
+            .add(&[Value::Text("active".into())], large_row_id_1, 0)
+            .unwrap();
+        index
+            .add(&[Value::Text("active".into())], large_row_id_2, 0)
+            .unwrap();
+        index
+            .add(&[Value::Text("inactive".into())], large_row_id_3, 0)
+            .unwrap();
+
+        // Verify we can find them
+        let results = index.find(&[Value::Text("active".into())]).unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().any(|e| e.row_id == large_row_id_1));
+        assert!(results.iter().any(|e| e.row_id == large_row_id_2));
+
+        let results = index.find(&[Value::Text("inactive".into())]).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].row_id, large_row_id_3);
+
+        // Verify removal works
+        index
+            .remove(&[Value::Text("active".into())], large_row_id_1, 0)
+            .unwrap();
+        let results = index.find(&[Value::Text("active".into())]).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].row_id, large_row_id_2);
+    }
+
+    #[test]
+    fn test_bitmap_index_keeps_negative_row_ids_in_order() {
+        let index = BitmapIndex::new(
+            "idx_status".to_string(),
+            "orders".to_string(),
+            vec!["status".to_string()],
+            vec![1],
+            vec![DataType::Text],
+            false,
+        );
+        let pending = [Value::Text("pending".into())];
+        for id in [5, -1, i64::MAX, 0, -7, i64::MIN + 1] {
+            index.add(&pending, id, 0).unwrap();
+        }
+        let entries: Vec<i64> = index
+            .find(&pending)
+            .unwrap()
+            .iter()
+            .map(|e| e.row_id)
+            .collect();
+        assert_eq!(entries, vec![i64::MIN + 1, -7, -1, 0, 5, i64::MAX]);
+
+        index.remove(&pending, -1, 0).unwrap();
+        index
+            .remove_batch_slice(&[(-7, &pending[..]), (5, &pending[..])])
+            .unwrap();
+        let mut left = Vec::new();
+        index.get_row_ids_equal_into(&pending, &mut left);
+        assert_eq!(left, vec![i64::MIN + 1, 0, i64::MAX]);
+    }
+}

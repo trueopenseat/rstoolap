@@ -1,0 +1,16 @@
+^src/rust/target$
+^src/rust/\.cargo-home$
+^src/Makevars$
+^src/.*\.o$
+^src/.*\.so$
+^src/.*\.dylib$
+^src/.*\.dll$
+^tools$
+^\.github$
+^cran-comments\.md$
+^.*\.Rproj$
+^\.Rproj\.user$
+^doc$
+^Meta$
+^revdep$
+^pkgdown$

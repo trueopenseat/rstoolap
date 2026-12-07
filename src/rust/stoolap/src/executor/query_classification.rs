@@ -1,0 +1,1067 @@
+// Copyright 2025 Stoolap Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Query Classification Cache
+//!
+//! This module caches pre-computed characteristics of SELECT statements to avoid
+//! repeated AST traversals. For example, determining if a query has aggregation
+//! requires walking the entire SELECT column list - we cache this result.
+//!
+//! # Performance Impact
+//!
+//! Before: has_aggregation() called 3-5 times per query, each traversing all columns
+//! After: Single traversal on first access, O(1) lookup thereafter
+
+use std::hash::{Hash, Hasher};
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+
+use crate::common::KeyHasher;
+use lru::LruCache;
+use parking_lot::Mutex;
+
+use crate::executor::utils::expression_contains_aggregate;
+use crate::executor::volatility::expression_volatility;
+use crate::functions::Volatility;
+use crate::parser::ast::{
+    Expression, FunctionCall, GroupByModifier, SelectStatement, WindowDefinition,
+};
+
+/// Maximum number of cached query classifications (LRU eviction)
+const CLASSIFICATION_CACHE_SIZE: usize = 512;
+
+/// Global cache for query classifications
+/// Dual-hash key: two independent 64-bit hashes over the same inputs
+type ClassificationKey = (u64, u64);
+
+static CLASSIFICATION_CACHE: Mutex<Option<LruCache<ClassificationKey, Arc<QueryClassification>>>> =
+    Mutex::new(None);
+
+/// Clear the classification cache. Call on database drop to release memory.
+pub fn clear_classification_cache() {
+    let mut guard = CLASSIFICATION_CACHE.lock();
+    *guard = None;
+}
+
+/// Pre-computed characteristics of a SELECT statement
+/// Some fields are computed for future optimizations but not yet used.
+#[derive(Debug, Clone)]
+pub struct QueryClassification {
+    // === Basic query structure ===
+    /// Whether the query has aggregate functions (COUNT, SUM, etc.)
+    pub has_aggregation: bool,
+    /// Whether the query has window functions (ROW_NUMBER, etc.)
+    pub has_window_functions: bool,
+    /// Whether the query has GROUP BY clause
+    pub has_group_by: bool,
+    /// Whether the query has ORDER BY clause
+    pub has_order_by: bool,
+    /// Whether the query has LIMIT clause
+    pub has_limit: bool,
+    /// Whether the query has OFFSET clause
+    pub has_offset: bool,
+    /// Whether the query has DISTINCT
+    pub has_distinct: bool,
+    /// Whether the query has DISTINCT ON (expr, ...)
+    pub has_distinct_on: bool,
+    /// Whether the query has CTEs (WITH clause)
+    pub has_cte: bool,
+    /// Whether the query has set operations (UNION, etc.)
+    pub has_set_operations: bool,
+    /// Whether the query has HAVING clause
+    pub has_having: bool,
+
+    // === SELECT clause analysis ===
+    /// Whether the SELECT is `*` (all columns)
+    pub is_select_star: bool,
+
+    // === JOIN analysis ===
+    /// Whether the query has any joins
+    pub has_joins: bool,
+
+    // === WHERE clause analysis ===
+    /// Whether query has a WHERE clause
+    pub has_where: bool,
+    /// Whether WHERE clause has parameters ($1, $2, etc.)
+    pub where_has_parameters: bool,
+    /// Whether WHERE clause has any subqueries
+    pub where_has_subqueries: bool,
+    /// Whether WHERE has correlated subqueries (references outer columns)
+    pub where_has_correlated_subqueries: bool,
+    /// Whether WHERE or SELECT has non-deterministic functions (NOW, RANDOM, UUID, etc.)
+    /// that return different values per execution and must not be semantically cached
+    pub has_nondeterministic_functions: bool,
+
+    // === SELECT clause correlated subqueries ===
+    /// Whether any SELECT column has correlated subqueries
+    pub select_has_correlated_subqueries: bool,
+    /// Whether the SELECT list, HAVING, GROUP BY or a part of a named window
+    /// an OVER reads holds a subquery of any form
+    pub grouped_has_subqueries: bool,
+    /// Whether the SELECT list, ORDER BY or DISTINCT ON holds a subquery of any form
+    pub output_has_subqueries: bool,
+
+    // === ORDER BY analysis ===
+    /// Whether ORDER BY has correlated subqueries
+    pub order_by_has_correlated_subqueries: bool,
+
+    /// Whether the statement, or one inside it, names `_rowid_` or the row id
+    /// slot a spelled one reads
+    pub names_rowid: bool,
+}
+
+impl QueryClassification {
+    /// A `SELECT *` whose filtered rows the semantic cache may hold: no
+    /// parameters but the literals of its text when `literal_params`, no
+    /// subqueries or volatile functions, and nothing reshaping the rows; no
+    /// rowid, which the cached rows do not carry
+    pub fn semantic_cacheable(&self, literal_params: bool) -> bool {
+        self.is_select_star
+            && !self.has_aggregation
+            && !self.has_window_functions
+            && !self.has_group_by
+            && !self.has_order_by
+            && !self.has_distinct
+            && !self.has_limit
+            && Self::filter_cacheable(
+                self.names_rowid,
+                self.where_has_subqueries,
+                self.where_has_parameters,
+                self.has_nondeterministic_functions,
+                literal_params,
+            )
+    }
+
+    /// Whether the semantic cache may hold the rows of a table `expr`
+    /// filters, as it holds a `SELECT *`'s by its WHERE
+    pub(crate) fn semantic_filter(expr: &Expression, literal_params: bool) -> bool {
+        let (has_parameters, has_subqueries, ..) = Self::analyze_where_clause(expr);
+        Self::filter_cacheable(
+            super::utils::expr_names_rowid(expr),
+            has_subqueries,
+            has_parameters,
+            Self::expression_has_nondeterministic_functions(expr),
+            literal_params,
+        )
+    }
+
+    /// The one rule for a filter the cache answers: no rowid, no subquery,
+    /// no volatile function, no parameter but the text's literals
+    fn filter_cacheable(
+        names_rowid: bool,
+        has_subqueries: bool,
+        has_parameters: bool,
+        volatile: bool,
+        literal_params: bool,
+    ) -> bool {
+        !names_rowid && !has_subqueries && (!has_parameters || literal_params) && !volatile
+    }
+
+    /// Classify a SELECT statement, computing all characteristics in a single pass
+    pub fn classify(stmt: &SelectStatement) -> Self {
+        // Basic query structure
+        let has_aggregation = Self::check_has_aggregation(stmt);
+        let has_window_functions = Self::check_has_window_functions(stmt);
+        let has_group_by = !stmt.group_by.columns.is_empty();
+        let has_order_by = !stmt.order_by.is_empty();
+        let has_limit = stmt.limit.is_some();
+        let has_offset = stmt.offset.is_some();
+        let has_distinct = stmt.distinct;
+        let has_distinct_on = !stmt.distinct_on.is_empty();
+        let has_cte = stmt.with.is_some();
+        let has_set_operations = !stmt.set_operations.is_empty();
+        let has_having = stmt.having.is_some();
+
+        // SELECT clause analysis
+        let is_select_star =
+            stmt.columns.len() == 1 && matches!(stmt.columns.first(), Some(Expression::Star(_)));
+
+        // JOIN analysis
+        let has_joins = stmt.table_expr.as_deref().is_some_and(Self::has_join);
+
+        // WHERE clause analysis
+        let has_where = stmt.where_clause.is_some();
+        let (where_has_parameters, where_has_subqueries, where_has_correlated_subqueries) =
+            if let Some(ref where_clause) = stmt.where_clause {
+                Self::analyze_where_clause(where_clause)
+            } else {
+                (false, false, false)
+            };
+
+        // Non-deterministic function detection (NOW, RANDOM, UUID, etc.)
+        // Check both WHERE and SELECT columns — semantic cache must not serve stale
+        // results when any part of the query uses non-deterministic functions.
+        let has_nondeterministic_functions = stmt
+            .where_clause
+            .as_ref()
+            .is_some_and(|wc| Self::expression_has_nondeterministic_functions(wc))
+            || stmt
+                .columns
+                .iter()
+                .any(Self::expression_has_nondeterministic_functions);
+
+        // SELECT column correlated subquery analysis
+        let select_has_correlated_subqueries = stmt
+            .columns
+            .iter()
+            .any(super::Executor::has_correlated_subqueries);
+
+        let windows = super::Executor::used_window_defs(stmt);
+        let grouped_has_subqueries = stmt
+            .columns
+            .iter()
+            .chain(stmt.having.as_deref())
+            .chain(&stmt.group_by.columns)
+            .chain(grouping_set_items(stmt))
+            .chain(window_def_items(&windows))
+            .any(super::Executor::has_subqueries);
+        let output_has_subqueries = stmt
+            .columns
+            .iter()
+            .chain(stmt.order_by.iter().map(|ob| &ob.expression))
+            .chain(&stmt.distinct_on)
+            .any(super::Executor::has_subqueries);
+
+        // ORDER BY correlated subquery analysis
+        let order_by_has_correlated_subqueries = stmt
+            .order_by
+            .iter()
+            .any(|ob| super::Executor::has_correlated_subqueries(&ob.expression));
+
+        QueryClassification {
+            has_aggregation,
+            has_window_functions,
+            has_group_by,
+            has_order_by,
+            has_limit,
+            has_offset,
+            has_distinct,
+            has_distinct_on,
+            has_cte,
+            has_set_operations,
+            has_having,
+            is_select_star,
+            has_joins,
+            has_where,
+            where_has_parameters,
+            where_has_subqueries,
+            where_has_correlated_subqueries,
+            has_nondeterministic_functions,
+            select_has_correlated_subqueries,
+            grouped_has_subqueries,
+            output_has_subqueries,
+            order_by_has_correlated_subqueries,
+            names_rowid: super::utils::names_rowid(stmt),
+        }
+    }
+
+    /// Whether a FROM expression holds a join
+    fn has_join(expr: &Expression) -> bool {
+        match expr {
+            Expression::JoinSource(_) => true,
+            Expression::Aliased(aliased) => Self::has_join(&aliased.expression),
+            _ => false,
+        }
+    }
+
+    /// Analyze WHERE clause for parameters, subqueries and correlated subqueries
+    fn analyze_where_clause(expr: &Expression) -> (bool, bool, bool) {
+        let has_parameters = super::utils::expression_has_parameters(expr);
+        let mut has_exists = false;
+        let mut has_in_subquery = false;
+        let mut has_scalar_subquery = false;
+        let mut has_all_any = false;
+
+        Self::analyze_where_expr_recursive(
+            expr,
+            &mut has_exists,
+            &mut has_in_subquery,
+            &mut has_scalar_subquery,
+            &mut has_all_any,
+        );
+
+        let has_subqueries = has_exists || has_in_subquery || has_scalar_subquery || has_all_any;
+
+        // Check for correlated subqueries (expensive AST traversal - cached here)
+        let has_correlated = super::Executor::has_correlated_subqueries(expr);
+
+        (has_parameters, has_subqueries, has_correlated)
+    }
+
+    /// Recursively analyze WHERE expression for subquery types
+    fn analyze_where_expr_recursive(
+        expr: &Expression,
+        has_exists: &mut bool,
+        has_in_subquery: &mut bool,
+        has_scalar_subquery: &mut bool,
+        has_all_any: &mut bool,
+    ) {
+        match expr {
+            Expression::Exists(_) => {
+                *has_exists = true;
+            }
+            Expression::AllAny(all_any) => {
+                *has_all_any = true;
+                Self::analyze_where_expr_recursive(
+                    &all_any.left,
+                    has_exists,
+                    has_in_subquery,
+                    has_scalar_subquery,
+                    has_all_any,
+                );
+            }
+            Expression::ScalarSubquery(_) => {
+                *has_scalar_subquery = true;
+            }
+            Expression::In(in_expr) => {
+                if matches!(
+                    in_expr.right.as_ref(),
+                    Expression::ScalarSubquery(_) | Expression::SubquerySource(_)
+                ) {
+                    *has_in_subquery = true;
+                }
+                Self::analyze_where_expr_recursive(
+                    &in_expr.left,
+                    has_exists,
+                    has_in_subquery,
+                    has_scalar_subquery,
+                    has_all_any,
+                );
+                Self::analyze_where_expr_recursive(
+                    &in_expr.right,
+                    has_exists,
+                    has_in_subquery,
+                    has_scalar_subquery,
+                    has_all_any,
+                );
+            }
+            Expression::Infix(infix) => {
+                Self::analyze_where_expr_recursive(
+                    &infix.left,
+                    has_exists,
+                    has_in_subquery,
+                    has_scalar_subquery,
+                    has_all_any,
+                );
+                Self::analyze_where_expr_recursive(
+                    &infix.right,
+                    has_exists,
+                    has_in_subquery,
+                    has_scalar_subquery,
+                    has_all_any,
+                );
+            }
+            Expression::Prefix(prefix) => {
+                Self::analyze_where_expr_recursive(
+                    &prefix.right,
+                    has_exists,
+                    has_in_subquery,
+                    has_scalar_subquery,
+                    has_all_any,
+                );
+            }
+            Expression::FunctionCall(func) => {
+                for arg in func
+                    .arguments
+                    .iter()
+                    .chain(func.filter.as_deref())
+                    .chain(func.order_by.iter().map(|o| &o.expression))
+                {
+                    Self::analyze_where_expr_recursive(
+                        arg,
+                        has_exists,
+                        has_in_subquery,
+                        has_scalar_subquery,
+                        has_all_any,
+                    );
+                }
+            }
+            Expression::Case(case) => {
+                if let Some(ref value) = case.value {
+                    Self::analyze_where_expr_recursive(
+                        value,
+                        has_exists,
+                        has_in_subquery,
+                        has_scalar_subquery,
+                        has_all_any,
+                    );
+                }
+                for wc in &case.when_clauses {
+                    Self::analyze_where_expr_recursive(
+                        &wc.condition,
+                        has_exists,
+                        has_in_subquery,
+                        has_scalar_subquery,
+                        has_all_any,
+                    );
+                    Self::analyze_where_expr_recursive(
+                        &wc.then_result,
+                        has_exists,
+                        has_in_subquery,
+                        has_scalar_subquery,
+                        has_all_any,
+                    );
+                }
+                if let Some(ref else_val) = case.else_value {
+                    Self::analyze_where_expr_recursive(
+                        else_val,
+                        has_exists,
+                        has_in_subquery,
+                        has_scalar_subquery,
+                        has_all_any,
+                    );
+                }
+            }
+            Expression::Between(between) => {
+                Self::analyze_where_expr_recursive(
+                    &between.expr,
+                    has_exists,
+                    has_in_subquery,
+                    has_scalar_subquery,
+                    has_all_any,
+                );
+                Self::analyze_where_expr_recursive(
+                    &between.lower,
+                    has_exists,
+                    has_in_subquery,
+                    has_scalar_subquery,
+                    has_all_any,
+                );
+                Self::analyze_where_expr_recursive(
+                    &between.upper,
+                    has_exists,
+                    has_in_subquery,
+                    has_scalar_subquery,
+                    has_all_any,
+                );
+            }
+            Expression::Cast(cast) => {
+                Self::analyze_where_expr_recursive(
+                    &cast.expr,
+                    has_exists,
+                    has_in_subquery,
+                    has_scalar_subquery,
+                    has_all_any,
+                );
+            }
+            Expression::Like(like) => {
+                for part in [Some(&like.left), Some(&like.pattern), like.escape.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    Self::analyze_where_expr_recursive(
+                        part,
+                        has_exists,
+                        has_in_subquery,
+                        has_scalar_subquery,
+                        has_all_any,
+                    );
+                }
+            }
+            Expression::List(list) => {
+                for element in &list.elements {
+                    Self::analyze_where_expr_recursive(
+                        element,
+                        has_exists,
+                        has_in_subquery,
+                        has_scalar_subquery,
+                        has_all_any,
+                    );
+                }
+            }
+            Expression::ExpressionList(list) => {
+                for element in &list.expressions {
+                    Self::analyze_where_expr_recursive(
+                        element,
+                        has_exists,
+                        has_in_subquery,
+                        has_scalar_subquery,
+                        has_all_any,
+                    );
+                }
+            }
+            Expression::Aliased(aliased) => {
+                Self::analyze_where_expr_recursive(
+                    &aliased.expression,
+                    has_exists,
+                    has_in_subquery,
+                    has_scalar_subquery,
+                    has_all_any,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether `stmt` aggregates its rows: its SELECT list holds an aggregate
+    /// call, or it groups or judges its rows by a HAVING
+    fn check_has_aggregation(stmt: &SelectStatement) -> bool {
+        Self::groups(stmt) || stmt.columns.iter().any(expression_contains_aggregate)
+    }
+
+    /// Whether `stmt` groups its rows or judges them by a HAVING: a GROUP
+    /// BY, an empty grouping set included, or a HAVING
+    pub(crate) fn groups(stmt: &SelectStatement) -> bool {
+        !stmt.group_by.columns.is_empty()
+            || !matches!(stmt.group_by.modifier, GroupByModifier::None)
+            || stmt.having.is_some()
+    }
+
+    /// Check if any column expression contains window functions
+    fn check_has_window_functions(stmt: &SelectStatement) -> bool {
+        stmt.columns
+            .iter()
+            .chain(stmt.order_by.iter().map(|ob| &ob.expression))
+            .any(Self::expression_has_window_function)
+    }
+
+    /// Check if an expression contains window functions
+    pub(crate) fn expression_has_window_function(expr: &Expression) -> bool {
+        expr.holds_window()
+    }
+
+    /// Whether an expression may answer differently in another statement
+    /// (NOW, RANDOM): such a query is never served from the semantic cache.
+    /// A function the registry does not hold counts as volatile
+    fn expression_has_nondeterministic_functions(expr: &Expression) -> bool {
+        expression_volatility(expr, crate::functions::global_registry()) != Volatility::Fixed
+    }
+}
+
+/// Compute a cache key for a SELECT statement
+/// Only hashes structural elements that affect classification (not literal values)
+/// Uses KeyHasher which is 2-5x faster than SipHash for small keys.
+fn compute_classification_key(stmt: &SelectStatement) -> ClassificationKey {
+    // Two independent algorithms over the same inputs; a single unverified
+    // 64-bit hash is not collision-safe as a cache identity (PR #36
+    // lesson), and a collision here pins the wrong classification into the
+    // plan's OnceLock.
+    // The one input of the classification a name decides, over every
+    // statement inside it too
+    let names_rowid = super::utils::names_rowid(stmt);
+    let mut h1 = KeyHasher::default();
+    names_rowid.hash(&mut h1);
+    hash_classification_inputs(stmt, &mut h1);
+
+    use std::hash::BuildHasher;
+    let mut h2 = ahash::RandomState::with_seeds(
+        0x9e37_79b9_7f4a_7c15,
+        0xf39c_c060_5ced_c834,
+        0x1082_276b_f3a2_7251,
+        0x8f4c_a136_bef1_39c9,
+    )
+    .build_hasher();
+    names_rowid.hash(&mut h2);
+    hash_classification_inputs(stmt, &mut h2);
+
+    (h1.finish(), h2.finish())
+}
+
+/// Hash every statement input the classifier reads.
+fn hash_classification_inputs<H: std::hash::Hasher>(stmt: &SelectStatement, hasher: &mut H) {
+    // Hash structural properties
+    stmt.distinct.hash(hasher);
+    stmt.distinct_on.len().hash(hasher);
+    stmt.columns.len().hash(hasher);
+    stmt.group_by.columns.len().hash(hasher);
+    stmt.order_by.len().hash(hasher);
+    stmt.limit.is_some().hash(hasher);
+    stmt.offset.is_some().hash(hasher);
+    stmt.having.is_some().hash(hasher);
+    stmt.with.is_some().hash(hasher);
+    stmt.set_operations.len().hash(hasher);
+
+    // Hash DISTINCT ON expression structures
+    for expr in &stmt.distinct_on {
+        hash_expression_structure(expr, hasher);
+    }
+
+    // Hash column expression types (not values)
+    for col in &stmt.columns {
+        hash_expression_structure(col, hasher);
+    }
+
+    // Hash WHERE clause structure if present
+    if let Some(ref where_clause) = stmt.where_clause {
+        hash_expression_structure(where_clause, hasher);
+    }
+
+    // Hash ORDER BY expressions (critical for correlated subquery detection)
+    // Without this, queries with same ORDER BY count but different expressions
+    // would incorrectly share classification (e.g., "ORDER BY 1" vs "ORDER BY (SELECT ...)")
+    for ob in &stmt.order_by {
+        hash_expression_structure(&ob.expression, hasher);
+        ob.ascending.hash(hasher);
+        ob.nulls_first.hash(hasher);
+    }
+
+    // Hash GROUP BY expressions, and the modifier with each grouping set's
+    for gb in &stmt.group_by.columns {
+        hash_expression_structure(gb, hasher);
+    }
+    std::mem::discriminant(&stmt.group_by.modifier).hash(hasher);
+    if let GroupByModifier::GroupingSets(sets) = &stmt.group_by.modifier {
+        for set in sets {
+            set.len().hash(hasher);
+            for item in set {
+                hash_expression_structure(item, hasher);
+            }
+        }
+    }
+
+    // Hash HAVING clause if present
+    if let Some(ref having) = stmt.having {
+        hash_expression_structure(having, hasher);
+    }
+
+    // Hash the named windows' parts the OVERs read, which
+    // grouped_has_subqueries reads: which ones depends on each OVER
+    let windows = super::Executor::used_window_defs(stmt);
+    for def in &windows {
+        def.partition_by.len().hash(hasher);
+        def.order_by.len().hash(hasher);
+        def.frame.as_ref().map(|f| f.offsets().count()).hash(hasher);
+    }
+    for item in window_def_items(&windows) {
+        hash_expression_structure(item, hasher);
+    }
+
+    // Hash FROM structure: without it `SELECT * FROM a` and
+    // `SELECT * FROM a JOIN b ON ...` share a key and trade
+    // classifications (has_joins, join_count, is_simple_scan).
+    stmt.table_expr.is_some().hash(hasher);
+    if let Some(ref table_expr) = stmt.table_expr {
+        hash_table_expr_structure(table_expr, hasher);
+    }
+}
+
+/// Hash the join/derived-table shape of a FROM expression, mirroring what
+/// `analyze_table_source` and the correlation rule read: join nesting,
+/// types and conditions, and source names WITH aliases (the alias decides
+/// whether a qualified reference is local or an outer correlation).
+fn hash_table_expr_structure<H: std::hash::Hasher>(expr: &Expression, hasher: &mut H) {
+    std::mem::discriminant(expr).hash(hasher);
+    match expr {
+        Expression::JoinSource(join) => {
+            join.join_type.hash(hasher);
+            hash_table_expr_structure(&join.left, hasher);
+            hash_table_expr_structure(&join.right, hasher);
+            join.condition.is_some().hash(hasher);
+            if let Some(ref condition) = join.condition {
+                hash_expression_structure(condition, hasher);
+            }
+        }
+        Expression::Aliased(aliased) => {
+            aliased.alias.value_lower.hash(hasher);
+            hash_table_expr_structure(&aliased.expression, hasher);
+        }
+        Expression::TableSource(ts) => {
+            ts.name.value_lower.hash(hasher);
+            ts.alias.is_some().hash(hasher);
+            if let Some(ref alias) = ts.alias {
+                alias.value_lower.hash(hasher);
+            }
+        }
+        Expression::Identifier(ident) => {
+            ident.value_lower.hash(hasher);
+        }
+        Expression::SubquerySource(subquery) => {
+            if let Some(ref alias) = subquery.alias {
+                alias.value_lower.hash(hasher);
+            }
+            hash_classification_inputs(&subquery.subquery, hasher);
+        }
+        Expression::ValuesSource(values) => {
+            if let Some(ref alias) = values.alias {
+                alias.value_lower.hash(hasher);
+            }
+        }
+        Expression::FunctionTableSource(fs) => {
+            fs.function.value_lower.hash(hasher);
+            if let Some(ref alias) = fs.alias {
+                alias.value_lower.hash(hasher);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Each item of `stmt`'s grouping sets, as written, none without them
+fn grouping_set_items(stmt: &SelectStatement) -> impl Iterator<Item = &Expression> {
+    let sets: &[Vec<Expression>] = match &stmt.group_by.modifier {
+        GroupByModifier::GroupingSets(sets) => sets,
+        _ => &[],
+    };
+    sets.iter().flatten()
+}
+
+/// The PARTITION BY and ORDER BY keys and frame offsets of named windows
+fn window_def_items(defs: &[WindowDefinition]) -> impl Iterator<Item = &Expression> {
+    defs.iter().flat_map(WindowDefinition::expressions)
+}
+
+/// Hash a call's name case-insensitively, without allocating, and every
+/// part of it the classifier reads: its arguments, FILTER and ORDER BY
+fn hash_call_structure<H: std::hash::Hasher>(func: &FunctionCall, hasher: &mut H) {
+    for c in func.function.bytes() {
+        c.to_ascii_uppercase().hash(hasher);
+    }
+    func.arguments.len().hash(hasher);
+    func.filter.is_some().hash(hasher);
+    func.order_by.len().hash(hasher);
+    let read = func
+        .arguments
+        .iter()
+        .chain(func.filter.as_deref())
+        .chain(func.order_by.iter().map(|o| &o.expression));
+    for expr in read {
+        hash_expression_structure(expr, hasher);
+    }
+}
+
+/// Hash the structural elements of an expression (discriminants, not values)
+fn hash_expression_structure<H: std::hash::Hasher>(expr: &Expression, hasher: &mut H) {
+    std::mem::discriminant(expr).hash(hasher);
+
+    match expr {
+        Expression::FunctionCall(func) => hash_call_structure(func, hasher),
+        Expression::Window(wf) => {
+            hash_call_structure(&wf.function, hasher);
+            wf.partition_by.len().hash(hasher);
+            wf.frame_offsets().count().hash(hasher);
+            let read = wf
+                .partition_by
+                .iter()
+                .chain(wf.order_by.iter().map(|o| &o.expression))
+                .chain(wf.frame_offsets());
+            for expr in read {
+                hash_expression_structure(expr, hasher);
+            }
+        }
+        Expression::Aliased(aliased) => {
+            hash_expression_structure(&aliased.expression, hasher);
+        }
+        Expression::Infix(infix) => {
+            infix.operator.hash(hasher);
+            hash_expression_structure(&infix.left, hasher);
+            hash_expression_structure(&infix.right, hasher);
+        }
+        Expression::Prefix(prefix) => {
+            hash_expression_structure(&prefix.right, hasher);
+        }
+        Expression::Cast(cast) => {
+            cast.type_name.hash(hasher);
+            hash_expression_structure(&cast.expr, hasher);
+        }
+        Expression::Case(case) => {
+            if let Some(ref value) = case.value {
+                hash_expression_structure(value, hasher);
+            }
+            case.when_clauses.len().hash(hasher);
+            for wc in &case.when_clauses {
+                hash_expression_structure(&wc.condition, hasher);
+                hash_expression_structure(&wc.then_result, hasher);
+            }
+            if let Some(ref else_val) = case.else_value {
+                hash_expression_structure(else_val, hasher);
+            }
+        }
+        Expression::In(in_expr) => {
+            in_expr.not.hash(hasher);
+            hash_expression_structure(&in_expr.left, hasher);
+            hash_expression_structure(&in_expr.right, hasher);
+        }
+        Expression::Between(between) => {
+            between.not.hash(hasher);
+            hash_expression_structure(&between.expr, hasher);
+            hash_expression_structure(&between.lower, hasher);
+            hash_expression_structure(&between.upper, hasher);
+        }
+        Expression::List(list) => {
+            list.elements.len().hash(hasher);
+            // Children matter: the classifier walks IN-list elements for
+            // non-determinism, so `IN (1, 2)` and `IN (1, RANDOM())` must
+            // not share a key.
+            for e in &list.elements {
+                hash_expression_structure(e, hasher);
+            }
+        }
+        Expression::ExpressionList(list) => {
+            list.expressions.len().hash(hasher);
+            for e in &list.expressions {
+                hash_expression_structure(e, hasher);
+            }
+        }
+        Expression::Like(like) => {
+            like.operator.hash(hasher);
+            hash_expression_structure(&like.left, hasher);
+            hash_expression_structure(&like.pattern, hasher);
+            if let Some(ref escape) = like.escape {
+                hash_expression_structure(escape, hasher);
+            }
+        }
+        Expression::QuantifiedSet(quantified) => {
+            hash_expression_structure(&quantified.left, hasher);
+            quantified.operator.hash(hasher);
+            quantified.all.hash(hasher);
+            quantified.members.len().hash(hasher);
+        }
+        Expression::ScalarSubquery(subquery) => {
+            hash_classification_inputs(&subquery.subquery, hasher);
+        }
+        Expression::SubquerySource(subquery) => {
+            if let Some(ref alias) = subquery.alias {
+                alias.value_lower.hash(hasher);
+            }
+            hash_classification_inputs(&subquery.subquery, hasher);
+        }
+        Expression::Exists(exists) => {
+            hash_classification_inputs(&exists.subquery, hasher);
+        }
+        Expression::AllAny(all_any) => {
+            hash_expression_structure(&all_any.left, hasher);
+            hash_classification_inputs(&all_any.subquery, hasher);
+        }
+        Expression::QualifiedIdentifier(qi) => {
+            // CRITICAL: Hash the qualifier (table name/alias) to distinguish correlated references
+            // e.g., "c.id" vs "o.id" - the qualifier determines if it's an outer reference
+            for c in qi.qualifier.value_lower.bytes() {
+                c.hash(hasher);
+            }
+        }
+        Expression::Parameter(param) => {
+            param.index.hash(hasher);
+        }
+        _ => {
+            // For literals and unqualified identifiers, just use discriminant
+        }
+    }
+}
+
+/// Get or compute the classification for a SELECT statement
+pub fn get_classification(stmt: &SelectStatement) -> Arc<QueryClassification> {
+    let cache_key = compute_classification_key(stmt);
+
+    // Single lock to avoid TOCTOU race condition where another thread
+    // could compute and insert the same classification between our check and insert
+    let mut guard = CLASSIFICATION_CACHE.lock();
+    let cache = guard.get_or_insert_with(|| {
+        LruCache::new(NonZeroUsize::new(CLASSIFICATION_CACHE_SIZE).unwrap())
+    });
+    classification_in(cache, cache_key, stmt)
+}
+
+/// Return the cached classification under `cache_key`, or compute and cache it
+fn classification_in(
+    cache: &mut LruCache<ClassificationKey, Arc<QueryClassification>>,
+    cache_key: ClassificationKey,
+    stmt: &SelectStatement,
+) -> Arc<QueryClassification> {
+    // Return cached if available, otherwise compute and cache
+    if let Some(classification) = cache.get(&cache_key) {
+        return classification.clone();
+    }
+
+    // Cache miss - compute classification while holding lock
+    // This is acceptable because classification is fast (single AST traversal)
+    let classification = Arc::new(QueryClassification::classify(stmt));
+    cache.put(cache_key, classification.clone());
+    classification
+}
+
+/// Clear the classification cache (for testing)
+#[cfg(test)]
+pub fn clear_cache() {
+    let mut guard = CLASSIFICATION_CACHE.lock();
+    if let Some(cache) = guard.as_mut() {
+        cache.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::ast::{GroupByClause, StarExpression};
+    use crate::parser::token::{Position, Token, TokenType};
+
+    fn dummy_token() -> Token {
+        Token::new(TokenType::Keyword, "SELECT", Position::new(0, 1, 1))
+    }
+
+    fn create_select_star() -> SelectStatement {
+        SelectStatement {
+            param_count: 0,
+            token: dummy_token(),
+            with: None,
+            distinct: false,
+            distinct_on: vec![],
+            columns: vec![Expression::Star(StarExpression {
+                token: dummy_token(),
+            })],
+            table_expr: None,
+            where_clause: None,
+            group_by: GroupByClause::default(),
+            having: None,
+            window_defs: vec![],
+            order_by: vec![],
+            limit: None,
+            offset: None,
+            set_operations: vec![],
+            prepared: None,
+        }
+    }
+
+    #[test]
+    fn test_select_star_classification() {
+        let stmt = create_select_star();
+        let classification = QueryClassification::classify(&stmt);
+
+        // Basic flags
+        assert!(classification.is_select_star);
+        assert!(!classification.has_aggregation);
+        assert!(!classification.has_window_functions);
+        assert!(!classification.has_group_by);
+        assert!(!classification.has_order_by);
+        assert!(!classification.has_limit);
+        assert!(!classification.has_distinct);
+
+        // New fields
+        assert!(!classification.has_joins);
+        assert!(!classification.has_where);
+        assert!(!classification.where_has_subqueries);
+    }
+
+    #[test]
+    fn test_classification_caching() {
+        let mut cache = LruCache::new(NonZeroUsize::new(CLASSIFICATION_CACHE_SIZE).unwrap());
+        let stmt = create_select_star();
+        let key = compute_classification_key(&stmt);
+
+        // First call - should compute
+        let class1 = classification_in(&mut cache, key, &stmt);
+        assert!(class1.is_select_star);
+
+        // Second call - should hit cache (same Arc)
+        let class2 = classification_in(&mut cache, key, &stmt);
+        assert!(Arc::ptr_eq(&class1, &class2));
+    }
+
+    #[test]
+    fn classification_key_distinguishes_join_shape() {
+        // Same SELECT list, WHERE, ORDER BY (all absent); only FROM differs.
+        let parse = |sql: &str| {
+            let mut parser = crate::parser::Parser::new(sql);
+            let mut program = parser.parse_program().unwrap();
+            match program.statements.pop().unwrap() {
+                crate::parser::ast::Statement::Select(s) => s,
+                other => panic!("expected SELECT, got {:?}", other),
+            }
+        };
+        let plain = parse("SELECT * FROM a");
+        let joined = parse("SELECT * FROM a JOIN b ON a.id = b.id");
+        let left_joined = parse("SELECT * FROM a LEFT JOIN b ON a.id = b.id");
+
+        let k_plain = compute_classification_key(&plain);
+        let k_joined = compute_classification_key(&joined);
+        let k_left = compute_classification_key(&left_joined);
+        assert_ne!(k_plain, k_joined, "join shape must be part of the key");
+        assert_ne!(k_joined, k_left, "join type must be part of the key");
+
+        clear_cache();
+        let c_plain = get_classification(&plain);
+        let c_joined = get_classification(&joined);
+        assert!(!c_plain.has_joins);
+        assert!(c_joined.has_joins);
+    }
+
+    #[test]
+    fn classification_key_distinguishes_in_list_children() {
+        let parse = |sql: &str| {
+            let mut parser = crate::parser::Parser::new(sql);
+            let mut program = parser.parse_program().unwrap();
+            match program.statements.pop().unwrap() {
+                crate::parser::ast::Statement::Select(s) => s,
+                other => panic!("expected SELECT, got {:?}", other),
+            }
+        };
+        let deterministic = parse("SELECT * FROM t WHERE x IN (1, 2)");
+        let random = parse("SELECT * FROM t WHERE x IN (1, RANDOM())");
+
+        let k_det = compute_classification_key(&deterministic);
+        let k_rand = compute_classification_key(&random);
+        assert_ne!(k_det, k_rand, "IN-list children must be part of the key");
+
+        clear_cache();
+        let c_det = get_classification(&deterministic);
+        let c_rand = get_classification(&random);
+        assert!(!c_det.has_nondeterministic_functions);
+        assert!(c_rand.has_nondeterministic_functions);
+    }
+
+    #[test]
+    fn classification_key_distinguishes_subquery_aliases() {
+        let parse = |sql: &str| {
+            let mut parser = crate::parser::Parser::new(sql);
+            let mut program = parser.parse_program().unwrap();
+            match program.statements.pop().unwrap() {
+                crate::parser::ast::Statement::Select(s) => s,
+                other => panic!("expected SELECT, got {:?}", other),
+            }
+        };
+        // Identical except the inner FROM alias: with `o` the qualified
+        // `o.id` resolves locally (uncorrelated), with `i` it refers to
+        // the outer table (correlated).
+        let local =
+            parse("SELECT * FROM outer_t o WHERE EXISTS (SELECT 1 FROM inner_t o WHERE o.id = 1)");
+        let correlated =
+            parse("SELECT * FROM outer_t o WHERE EXISTS (SELECT 1 FROM inner_t i WHERE o.id = 1)");
+
+        let k_local = compute_classification_key(&local);
+        let k_corr = compute_classification_key(&correlated);
+        assert_ne!(
+            k_local, k_corr,
+            "subquery FROM aliases must be part of the key"
+        );
+
+        clear_cache();
+        let c_local = get_classification(&local);
+        let c_corr = get_classification(&correlated);
+        assert!(!c_local.where_has_correlated_subqueries);
+        assert!(c_corr.where_has_correlated_subqueries);
+    }
+
+    /// With `FROM parent p` only `p` names the inner table, so `parent.pid`
+    /// is an outer reference even though the outer alias equals the inner
+    /// table's name. Without an alias the table name is inner.
+    #[test]
+    fn alias_hides_the_inner_table_name() {
+        let parse = |sql: &str| {
+            let mut parser = crate::parser::Parser::new(sql);
+            let mut program = parser.parse_program().unwrap();
+            match program.statements.pop().unwrap() {
+                crate::parser::ast::Statement::Select(s) => s,
+                other => panic!("expected SELECT, got {:?}", other),
+            }
+        };
+        let shadowed = parse(
+            "SELECT * FROM child parent WHERE EXISTS (SELECT 1 FROM parent p WHERE p.id = parent.pid)",
+        );
+        let bare =
+            parse("SELECT * FROM child x WHERE EXISTS (SELECT 1 FROM parent WHERE parent.id = 1)");
+
+        clear_cache();
+        assert!(get_classification(&shadowed).where_has_correlated_subqueries);
+        assert!(!get_classification(&bare).where_has_correlated_subqueries);
+    }
+}

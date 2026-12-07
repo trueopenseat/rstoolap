@@ -1,0 +1,201 @@
+[package]
+name = "stoolap"
+version = "0.5.2"
+edition = "2024"
+rust-version = "1.89"
+authors = ["Stoolap Contributors"]
+description = "High-performance embedded SQL database with MVCC, time-travel queries, and full ACID compliance"
+license = "Apache-2.0"
+repository = "https://github.com/stoolap/stoolap"
+homepage = "https://stoolap.io"
+documentation = "https://stoolap.io/docs/"
+readme = "README.md"
+keywords = ["database", "sql", "embedded", "mvcc", "acid"]
+categories = ["database", "database-implementations"]
+
+# The SQLite and DuckDB comparisons are their own crate, built only on
+# request, so `--all-features` here never compiles either database
+[workspace]
+members = [".", "compare"]
+default-members = ["."]
+
+[lib]
+name = "stoolap"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "stoolap"
+path = "src/bin/stoolap.rs"
+required-features = ["cli"]
+
+# PG server will be enabled once implemented
+# [[bin]]
+# name = "stoolap-pgserver"
+# path = "src/bin/pgserver.rs"
+# required-features = ["pg-server"]
+
+[dependencies]
+# Error handling
+thiserror = "2.0"
+
+# Concurrency
+parking_lot = { version = "0.12", features = ["arc_lock"] }
+rayon = { version = "1.8", optional = true }
+
+# Serialization
+serde = "1.0"
+serde_json = "1.0"
+
+# Time handling
+chrono = { version = "0.4", features = ["serde"] }
+
+# CLI (optional)
+clap = { version = "4.4", features = ["derive"], optional = true }
+rustyline = { version = "17.0", optional = true }
+comfy-table = { version = "7.2", optional = true }
+dirs = { version = "6.0", optional = true }
+
+# Checksums and hashing
+crc32fast = "1.4"
+crc32c = "0.6"
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+
+# Compression
+lz4rip = { version = "0.12.12", default-features = false, features = ["std"] }
+
+# Test support
+tempfile = { version = "3.9", optional = true }
+
+# Utilities
+smallvec = "1.11"
+memchr = "2.6"
+regex = "1.10"
+regex-automata = { version = "0.4", default-features = false, features = ["alloc"] }  # REGEXP_REPLACE expands groups under the size cap
+csv = "1.3"  # CSV parsing for COPY FROM
+radsort = "0.1"  # Radix sort - O(n) for integer keys
+rand = "0.9"  # Random number generation for RANDOM() function
+ahash = "0.8.12"  # Fast hash for hash indexes (DOS-resistant)
+hashbrown = "0.17"  # HashMap with raw_entry API for efficient group-by
+roaring = "0.11"  # Compressed bitmap indexes (used by Lucene, Druid, Spark)
+lru = "0.18"  # O(1) LRU cache for compiled expression programs
+
+# Optional ANN benchmark dependencies (download + decompress datasets)
+ureq = { version = "2", optional = true }
+flate2 = { version = "1", optional = true }
+
+# Global allocator
+stoolap-jemalloc = { version = "0.1.6", optional = true }
+
+# Semantic embedding (optional — enables EMBED() SQL function)
+candle-core = { version = "0.11", optional = true }
+candle-nn = { version = "0.11", optional = true }
+candle-transformers = { version = "0.11", optional = true }
+tokenizers = { version = "0.22", default-features = false, features = ["progressbar", "fancy-regex"], optional = true }
+hf-hub = { version = "0.4", optional = true }
+
+# Platform-specific file locking
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+
+# WASM dependencies
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = ["console", "Performance", "Window"] }
+getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
+web-time = "1.1"
+
+[dev-dependencies]
+anyhow = "1.0"
+criterion = { version = "0.8", features = ["html_reports"] }
+proptest = "1.4"
+serde = { version = "1.0", features = ["derive"] }
+tempfile = "3.9"
+sqllogictest = "0.29"
+
+[features]
+default = ["cli", "parallel", "jemalloc"]
+parallel = ["dep:rayon"]
+wasm = []  # Excludes parallel + persistence; for wasm32 builds
+ffi = []   # C FFI layer - enables extern "C" functions for language bindings
+cli = ["clap", "rustyline", "comfy-table", "dirs"]
+jemalloc = ["dep:stoolap-jemalloc"]
+heap-profile = ["jemalloc", "dep:flate2"]
+semantic = ["candle-core", "candle-nn", "candle-transformers", "tokenizers", "hf-hub"]
+ann-benchmark = ["dep:ureq", "dep:flate2"]
+test-failpoints = []
+stress-tests = []
+test-filedb = ["dep:tempfile"]  # Routes memory:// databases to temp file-backed databases for testing volume storage
+
+[[example]]
+name = "semantic_search"
+required-features = ["semantic"]
+
+[[example]]
+name = "ann_benchmark"
+required-features = ["ann-benchmark"]
+
+[profile.dev]
+debug = "limited"       # Faster incremental builds, keeps file:line backtraces
+split-debuginfo = "unpacked"     # Faster incremental linking on macOS
+
+# Tests keep debug assertions and overflow checks but run optimized code:
+# data-heavy tests run about five times faster, a rebuild takes longer.
+# The crate-local ThinLTO pass reruns over every unit after any edit
+[profile.test]
+opt-level = 1
+lto = "off"
+
+[profile.test.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+opt-level = 3
+debug = "limited"  # Backtraces with file:line, skip variable info
+
+# Maximum optimization profile (for published binaries / benchmarks)
+[profile.max]
+inherits = "release"
+lto = true            # Fat LTO for maximum runtime performance
+debug = false
+
+# Browser build (wasm-pack --profile wasm): optimized for size
+[profile.wasm]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+debug = false
+
+[[bench]]
+name = "group_by_keys"
+harness = false
+
+[profile.bench]
+lto = "thin"
+codegen-units = 1
+
+# CI test profile: faster compile, less disk usage
+[profile.ci]
+inherits = "release"
+codegen-units = 16    # Parallel codegen
+debug = false         # No debug symbols needed for tests
+
+[profile.fast]
+inherits = "release"
+incremental = true    # Recompile only the changed units: ~14 s per edit instead of ~90 s
+lto = false
+codegen-units = 16
+debug = false
+
+# Mutation testing profile: fast incremental builds
+[profile.mutants]
+inherits = "test"
+debug = "none"

@@ -1,0 +1,717 @@
+// Copyright 2025 Stoolap Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Volcano-style operator interface for streaming query execution.
+//!
+//! This module provides the foundation for a streaming execution model where
+//! operators pull rows on-demand rather than materializing everything upfront.
+//!
+//! # Architecture
+//!
+//! ```text
+//! ┌──────────────┐
+//! │ Consumer     │ ← Pulls rows via next()
+//! └──────┬───────┘
+//!        │
+//! ┌──────▼───────┐
+//! │ Join Op      │ ← Build side materialized, probe side streamed
+//! └──────┬───────┘
+//!        │
+//! ┌──────┴──────┐
+//! │             │
+//! ▼             ▼
+//! ┌─────┐   ┌─────┐
+//! │Scan │   │Scan │ ← Stream rows from storage
+//! └─────┘   └─────┘
+//! ```
+//!
+//! # Key Benefits
+//!
+//! 1. **Reduced Memory**: Only materialize what's needed (e.g., hash join build side)
+//! 2. **Early Termination**: LIMIT can stop execution without processing all rows
+//! 3. **Pipelining**: Multiple operators can work on the same row in sequence
+//! 4. **Zero-Copy**: RowRef allows referencing rows without cloning
+
+use std::fmt;
+
+use crate::common::{CompactArc, CompactVec};
+use crate::core::{Result, Row, Value};
+
+/// Volcano-style iterator interface for query operators.
+///
+/// Each operator implements this trait to participate in the streaming
+/// execution pipeline. The execution follows the open-next-close pattern:
+///
+/// 1. `open()` - Initialize the operator (called once)
+/// 2. `next()` - Get the next row (called repeatedly until None)
+/// 3. `close()` - Release resources (called once at end)
+///
+/// # Thread Safety
+///
+/// An operator runs on the thread of the statement it serves: one may
+/// borrow that statement's subquery blocks for as long as it runs.
+pub trait Operator {
+    /// Initialize the operator.
+    ///
+    /// Called once before the first `next()` call.
+    /// This is where child operators should be opened and
+    /// any one-time initialization should occur.
+    fn open(&mut self) -> Result<()>;
+
+    /// Get the next row from this operator.
+    ///
+    /// Returns:
+    /// - `Ok(Some(row))` - A row is available
+    /// - `Ok(None)` - No more rows (exhausted)
+    /// - `Err(e)` - An error occurred
+    ///
+    /// After returning `None`, subsequent calls should continue to return `None`.
+    fn next(&mut self) -> Result<Option<RowRef>>;
+
+    /// Close the operator and release resources.
+    ///
+    /// Called once after all rows have been consumed or when
+    /// execution is terminated early. Child operators should
+    /// also be closed.
+    fn close(&mut self) -> Result<()>;
+
+    /// The number of columns in each row this operator produces.
+    fn width(&self) -> usize;
+
+    /// Get an estimate of the number of rows this operator will produce.
+    ///
+    /// Returns `None` if the estimate is not available.
+    /// Used by the query planner for cost estimation.
+    fn estimated_rows(&self) -> Option<usize> {
+        None
+    }
+}
+
+/// A row reference that can be borrowed, owned, or composite.
+///
+/// This enum allows operators to return rows without always cloning:
+/// - `Borrowed`: Reference to an existing row (zero-copy)
+/// - `Owned`: An owned row (when materialization is needed)
+/// - `Composite`: Virtual row combining left and right join sides
+///
+/// # Performance
+///
+/// The key optimization is that `Composite` allows hash joins to
+/// return combined rows without actually copying values from both sides.
+/// Values are only copied when the final result is materialized.
+#[derive(Debug)]
+pub enum RowRef {
+    /// Owned row - the row data is owned by this RowRef.
+    Owned(Row),
+
+    /// Composite row - combines two rows without copying.
+    /// Used by join operators to avoid materializing combined rows.
+    Composite(CompositeRow),
+
+    /// Direct build composite - combines owned probe row with Arc-referenced build rows.
+    /// OPTIMIZATION: Avoids Arc allocation for probe row (saves 1 allocation per match).
+    /// Used for hash joins where build rows are shared via Arc.
+    DirectBuildComposite(DirectBuildCompositeRow),
+}
+
+impl RowRef {
+    /// Create an owned RowRef from a Row.
+    #[cfg(test)]
+    #[inline]
+    pub fn owned(row: Row) -> Self {
+        RowRef::Owned(row)
+    }
+
+    /// Create a composite RowRef from left and right rows.
+    #[cfg(test)]
+    #[inline]
+    pub fn composite(left: Row, right: Row) -> Self {
+        RowRef::Composite(CompositeRow::new(left, right))
+    }
+
+    /// Get the number of columns in this row.
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            RowRef::Owned(row) => row.len(),
+            RowRef::Composite(comp) => comp.len(),
+            RowRef::DirectBuildComposite(direct) => direct.len(),
+        }
+    }
+
+    /// Check if this row is empty.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Get a value by index without cloning.
+    #[inline]
+    pub fn get(&self, idx: usize) -> Option<&Value> {
+        match self {
+            RowRef::Owned(row) => row.get(idx),
+            RowRef::Composite(comp) => comp.get(idx),
+            RowRef::DirectBuildComposite(direct) => direct.get(idx),
+        }
+    }
+
+    /// Convert to an owned Row.
+    ///
+    /// For `Owned`, this is a no-op move.
+    /// For `Composite` and `DirectBuildComposite`, this materializes the combined row.
+    #[inline]
+    pub fn into_owned(self) -> Row {
+        self.into_owned_with_room(0)
+    }
+
+    /// [`Self::into_owned`], with room for `room` values more
+    #[inline]
+    pub(crate) fn into_owned_with_room(self, room: usize) -> Row {
+        match self {
+            RowRef::Owned(mut row) => {
+                if room > 0 {
+                    row.reserve(room);
+                }
+                row
+            }
+            RowRef::Composite(comp) => comp.materialize_owned_with_room(room),
+            RowRef::DirectBuildComposite(direct) => direct.materialize_owned_with_room(room),
+        }
+    }
+
+    /// Create a direct-build composite RowRef.
+    ///
+    /// OPTIMIZATION: Avoids Arc allocation for probe row.
+    /// Use this for 1:1 joins where probe row is owned and not shared.
+    #[inline]
+    pub fn direct_build_composite(
+        probe: Row,
+        build_rows: CompactArc<Vec<Row>>,
+        build_idx: usize,
+        probe_is_left: bool,
+    ) -> Self {
+        RowRef::DirectBuildComposite(DirectBuildCompositeRow::new(
+            probe,
+            build_rows,
+            build_idx,
+            probe_is_left,
+        ))
+    }
+}
+
+/// A composite row that references values from two source rows.
+///
+/// This is the key optimization for joins - instead of cloning all values
+/// from both the left and right rows into a new row, we keep references
+/// to both and provide a unified view.
+///
+/// # Memory Layout
+///
+/// ```text
+/// CompositeRow
+/// ├── left: Row (owned)
+/// ├── right: Row (owned)
+/// └── left_cols: usize
+///
+/// Logical columns: [left_col_0, left_col_1, ..., right_col_0, right_col_1, ...]
+///                  |<--- left_cols --->|<--- right cols --->|
+/// ```
+#[derive(Debug, Clone)]
+pub struct CompositeRow {
+    /// Left side of the join (probe row in hash join)
+    left: Row,
+    /// Right side of the join (build row in hash join)
+    right: Row,
+    /// Number of columns from the left side
+    left_cols: usize,
+}
+
+impl CompositeRow {
+    /// Create a new composite row from left and right parts.
+    #[inline]
+    pub fn new(left: Row, right: Row) -> Self {
+        let left_cols = left.len();
+        Self {
+            left,
+            right,
+            left_cols,
+        }
+    }
+
+    /// Get the total number of columns.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.left_cols + self.right.len()
+    }
+
+    /// Check if this composite row is empty.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.left.is_empty() && self.right.is_empty()
+    }
+
+    /// Get a value by index without cloning.
+    ///
+    /// Indexes 0..left_cols return from the left row.
+    /// Indexes left_cols..total return from the right row.
+    #[inline]
+    pub fn get(&self, idx: usize) -> Option<&Value> {
+        if idx < self.left_cols {
+            self.left.get(idx)
+        } else {
+            self.right.get(idx - self.left_cols)
+        }
+    }
+
+    /// Materialize into an owned Row (cloning version).
+    ///
+    /// This creates a single Row by copying all values from both sides.
+    /// Only call this when the final result needs to be stored.
+    /// Prefer `materialize_owned_with_room()` when you can consume the CompositeRow.
+    #[cfg(test)]
+    pub fn materialize(&self) -> Row {
+        let total = self.len();
+        let mut values: CompactVec<Value> = CompactVec::with_capacity(total);
+
+        // Copy left values using extend_clone for efficiency
+        values.extend_clone(self.left.as_slice());
+
+        // Copy right values using extend_clone for efficiency
+        values.extend_clone(self.right.as_slice());
+
+        Row::from_compact_vec(values)
+    }
+
+    /// Materialize into an owned Row by moving values, with room for
+    /// `room` values more
+    #[inline]
+    pub(crate) fn materialize_owned_with_room(self, room: usize) -> Row {
+        Row::from_combined_owned_with_room(self.left, self.right, room)
+    }
+}
+
+impl fmt::Display for CompositeRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "(")?;
+        for i in 0..self.len() {
+            if i > 0 {
+                write!(f, ", ")?;
+            }
+            if let Some(v) = self.get(i) {
+                write!(f, "{}", v)?;
+            } else {
+                write!(f, "NULL")?;
+            }
+        }
+        write!(f, ")")
+    }
+}
+
+/// A direct-build composite row that owns the probe row directly.
+///
+/// This stores the probe Row directly without Arc wrapping, saving one Arc
+/// allocation per matched row. The build rows are shared via Arc for
+/// efficient access.
+#[derive(Debug)]
+pub struct DirectBuildCompositeRow {
+    /// Probe row (owned directly, no Arc overhead)
+    probe: Row,
+    /// Shared reference to build rows
+    build_rows: CompactArc<Vec<Row>>,
+    /// Index into build_rows
+    build_idx: usize,
+    /// Number of columns from the probe side
+    probe_cols: usize,
+    /// Whether probe is left side (true) or right side (false)
+    probe_is_left: bool,
+}
+
+impl DirectBuildCompositeRow {
+    /// Create a new direct-build composite row.
+    #[inline]
+    pub fn new(
+        probe: Row,
+        build_rows: CompactArc<Vec<Row>>,
+        build_idx: usize,
+        probe_is_left: bool,
+    ) -> Self {
+        debug_assert!(
+            build_idx < build_rows.len(),
+            "build_idx {} out of bounds (len={})",
+            build_idx,
+            build_rows.len()
+        );
+        let probe_cols = probe.len();
+        Self {
+            probe,
+            build_rows,
+            build_idx,
+            probe_cols,
+            probe_is_left,
+        }
+    }
+
+    /// Get the total number of columns.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.probe_cols + self.build_rows[self.build_idx].len()
+    }
+
+    /// Check if this row is empty.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.probe.is_empty() && self.build_rows[self.build_idx].is_empty()
+    }
+
+    /// Get a value by index without cloning.
+    #[inline]
+    pub fn get(&self, idx: usize) -> Option<&Value> {
+        let build_row = &self.build_rows[self.build_idx];
+        if self.probe_is_left {
+            // Output: [probe, build]
+            if idx < self.probe_cols {
+                self.probe.get(idx)
+            } else {
+                build_row.get(idx - self.probe_cols)
+            }
+        } else {
+            // Output: [build, probe]
+            let build_cols = build_row.len();
+            if idx < build_cols {
+                build_row.get(idx)
+            } else {
+                self.probe.get(idx - build_cols)
+            }
+        }
+    }
+
+    /// Materialize into an owned Row by moving the probe values and cloning
+    /// the build values, with room for `room` values more
+    #[inline]
+    pub(crate) fn materialize_owned_with_room(self, room: usize) -> Row {
+        let build_row = &self.build_rows[self.build_idx];
+        let total = self.probe_cols + build_row.len();
+
+        let mut values: CompactVec<Value> = CompactVec::with_capacity(total + room);
+        if self.probe_is_left {
+            // Use extend_into_compact_vec to avoid intermediate Vec allocation
+            self.probe.extend_into_compact_vec(&mut values);
+            values.extend_clone(build_row.as_slice());
+        } else {
+            values.extend_clone(build_row.as_slice());
+            // Use extend_into_compact_vec to avoid intermediate Vec allocation
+            self.probe.extend_into_compact_vec(&mut values);
+        }
+        Row::from_compact_vec(values)
+    }
+}
+
+impl Clone for DirectBuildCompositeRow {
+    fn clone(&self) -> Self {
+        Self {
+            probe: self.probe.clone(),
+            build_rows: CompactArc::clone(&self.build_rows),
+            build_idx: self.build_idx,
+            probe_cols: self.probe_cols,
+            probe_is_left: self.probe_is_left,
+        }
+    }
+}
+
+impl fmt::Display for DirectBuildCompositeRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "(")?;
+        for i in 0..self.len() {
+            if i > 0 {
+                write!(f, ", ")?;
+            }
+            if let Some(v) = self.get(i) {
+                write!(f, "{}", v)?;
+            } else {
+                write!(f, "NULL")?;
+            }
+        }
+        write!(f, ")")
+    }
+}
+
+// ============================================================================
+// Helper Operators
+// ============================================================================
+
+/// An empty operator that produces no rows.
+///
+/// Useful as a placeholder or for empty result sets.
+pub struct EmptyOperator {
+    opened: bool,
+}
+
+impl EmptyOperator {
+    /// Create an empty operator with no columns.
+    pub fn new() -> Self {
+        Self { opened: false }
+    }
+}
+
+impl Default for EmptyOperator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Operator for EmptyOperator {
+    fn open(&mut self) -> Result<()> {
+        self.opened = true;
+        Ok(())
+    }
+
+    fn next(&mut self) -> Result<Option<RowRef>> {
+        Ok(None)
+    }
+
+    fn close(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn width(&self) -> usize {
+        0
+    }
+}
+
+/// An operator that yields rows from a pre-materialized vector.
+///
+/// This is useful for:
+/// - Converting existing `Vec<Row>` results to the operator model
+/// - CTEs that have been pre-computed
+/// - Subquery results
+pub struct MaterializedOperator {
+    rows: Vec<Row>,
+    width: usize,
+    current_idx: usize,
+    opened: bool,
+}
+
+impl MaterializedOperator {
+    /// Create an operator from a vector of rows of `width` columns.
+    pub fn new(rows: Vec<Row>, width: usize) -> Self {
+        Self {
+            rows,
+            width,
+            current_idx: 0,
+            opened: false,
+        }
+    }
+
+    /// Create from an `CompactArc<Vec<Row>>`, unwrapping if sole owner or cloning if shared.
+    /// This is optimal for CTE results which may have multiple references.
+    pub fn from_arc(arc_rows: CompactArc<Vec<Row>>, width: usize) -> Self {
+        let rows = CompactArc::try_unwrap(arc_rows).unwrap_or_else(|arc| (*arc).clone());
+        Self::new(rows, width)
+    }
+}
+
+impl Operator for MaterializedOperator {
+    fn open(&mut self) -> Result<()> {
+        self.current_idx = 0;
+        self.opened = true;
+        Ok(())
+    }
+
+    fn next(&mut self) -> Result<Option<RowRef>> {
+        if self.current_idx >= self.rows.len() {
+            return Ok(None);
+        }
+
+        // Take ownership of the row, leaving an empty Row in its place.
+        // This is O(1) instead of clone() which is O(n) for row width.
+        // Safe because we only iterate forward and never revisit rows.
+        let row = std::mem::take(&mut self.rows[self.current_idx]);
+        self.current_idx += 1;
+        Ok(Some(RowRef::Owned(row)))
+    }
+
+    fn close(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn width(&self) -> usize {
+        self.width
+    }
+
+    fn estimated_rows(&self) -> Option<usize> {
+        Some(self.rows.len())
+    }
+}
+
+// ============================================================================
+// QueryResult to Operator Adapter
+// ============================================================================
+
+use crate::storage::QueryResult as StorageQueryResult;
+
+/// Operator that streams rows from a QueryResult.
+///
+/// This adapter allows existing QueryResult (from table scans, etc.)
+/// to be used in the streaming operator pipeline. Unlike MaterializedOperator,
+/// this does NOT load all rows upfront - it streams them on demand.
+///
+/// # Benefits
+///
+/// - **Memory efficient**: Only one row in memory at a time
+/// - **Early termination**: LIMIT stops reading immediately
+/// - **Streaming pipeline**: Fits into Volcano execution model
+pub struct QueryResultOperator {
+    result: Box<dyn StorageQueryResult>,
+    width: usize,
+    opened: bool,
+}
+
+impl QueryResultOperator {
+    /// Create a new streaming operator from a QueryResult of `width` columns.
+    pub fn new(result: Box<dyn StorageQueryResult>, width: usize) -> Self {
+        Self {
+            result,
+            width,
+            opened: false,
+        }
+    }
+}
+
+impl Operator for QueryResultOperator {
+    fn open(&mut self) -> Result<()> {
+        self.opened = true;
+        Ok(())
+    }
+
+    fn next(&mut self) -> Result<Option<RowRef>> {
+        if !self.opened {
+            return Ok(None);
+        }
+
+        if self.result.next() {
+            // Use take_row() to avoid clone - takes ownership of the row
+            Ok(Some(RowRef::Owned(self.result.take_row())))
+        } else if let Some(error) = self.result.last_error() {
+            // A result that stopped on an error has not run out of rows
+            Err(error)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn close(&mut self) -> Result<()> {
+        self.result.close()
+    }
+
+    fn width(&self) -> usize {
+        self.width
+    }
+
+    fn estimated_rows(&self) -> Option<usize> {
+        // QueryResult doesn't expose count, return None
+        None
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::approx_constant)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_composite_row_basic() {
+        let left = Row::from_values(vec![Value::integer(1), Value::text("hello")]);
+        let right = Row::from_values(vec![Value::float(3.14), Value::boolean(true)]);
+
+        let comp = CompositeRow::new(left, right);
+
+        assert_eq!(comp.len(), 4);
+        assert_eq!(comp.get(0), Some(&Value::integer(1)));
+        assert_eq!(comp.get(1), Some(&Value::text("hello")));
+        assert_eq!(comp.get(2), Some(&Value::float(3.14)));
+        assert_eq!(comp.get(3), Some(&Value::boolean(true)));
+        assert_eq!(comp.get(4), None);
+    }
+
+    #[test]
+    fn test_composite_row_materialize() {
+        let left = Row::from_values(vec![Value::integer(1)]);
+        let right = Row::from_values(vec![Value::integer(2)]);
+
+        let comp = CompositeRow::new(left, right);
+        let materialized = comp.materialize();
+
+        assert_eq!(materialized.len(), 2);
+        assert_eq!(materialized.get(0), Some(&Value::integer(1)));
+        assert_eq!(materialized.get(1), Some(&Value::integer(2)));
+    }
+
+    #[test]
+    fn test_row_ref_owned() {
+        let row = Row::from_values(vec![Value::integer(42)]);
+        let row_ref = RowRef::owned(row);
+
+        assert_eq!(row_ref.len(), 1);
+        assert_eq!(row_ref.get(0), Some(&Value::integer(42)));
+
+        let owned = row_ref.into_owned();
+        assert_eq!(owned.get(0), Some(&Value::integer(42)));
+    }
+
+    #[test]
+    fn test_row_ref_composite() {
+        let left = Row::from_values(vec![Value::integer(1)]);
+        let right = Row::from_values(vec![Value::integer(2)]);
+        let row_ref = RowRef::composite(left, right);
+
+        assert_eq!(row_ref.len(), 2);
+        assert_eq!(row_ref.get(0), Some(&Value::integer(1)));
+        assert_eq!(row_ref.get(1), Some(&Value::integer(2)));
+    }
+
+    #[test]
+    fn test_empty_operator() {
+        let mut op = EmptyOperator::new();
+        op.open().unwrap();
+
+        assert!(op.next().unwrap().is_none());
+        assert!(op.next().unwrap().is_none());
+
+        op.close().unwrap();
+    }
+
+    #[test]
+    fn test_materialized_operator() {
+        let rows = vec![
+            Row::from_values(vec![Value::integer(1)]),
+            Row::from_values(vec![Value::integer(2)]),
+            Row::from_values(vec![Value::integer(3)]),
+        ];
+        let mut op = MaterializedOperator::new(rows, 1);
+        op.open().unwrap();
+
+        let row1 = op.next().unwrap().unwrap();
+        assert_eq!(row1.get(0), Some(&Value::integer(1)));
+
+        let row2 = op.next().unwrap().unwrap();
+        assert_eq!(row2.get(0), Some(&Value::integer(2)));
+
+        let row3 = op.next().unwrap().unwrap();
+        assert_eq!(row3.get(0), Some(&Value::integer(3)));
+
+        assert!(op.next().unwrap().is_none());
+
+        op.close().unwrap();
+    }
+}

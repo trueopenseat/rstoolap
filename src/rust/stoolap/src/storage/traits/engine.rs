@@ -1,0 +1,232 @@
+// Copyright 2025 Stoolap Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Engine trait for the storage engine
+//!
+
+use crate::common::KeyMap;
+
+use crate::common::CompactArc;
+use crate::core::{IsolationLevel, Result, RowVec, Schema};
+use crate::storage::mvcc::version_store::LayoutToken;
+use crate::storage::traits::{Index, Transaction};
+
+/// Engine represents the storage engine
+///
+/// This is the main entry point for interacting with the database.
+/// It manages transactions, tables, indexes, and persistence.
+///
+/// # Example
+///
+/// ```ignore
+/// let tx = engine.begin_transaction()?;
+/// // ... perform operations ...
+/// tx.commit()?;
+/// ```
+pub trait Engine: Send + Sync {
+    /// Begins a new transaction
+    ///
+    /// The transaction will use the engine's default isolation level.
+    fn begin_transaction(&self) -> Result<Box<dyn Transaction>>;
+
+    /// Begins a new transaction with a specific isolation level
+    ///
+    /// # Arguments
+    /// * `level` - The isolation level for the transaction
+    fn begin_transaction_with_level(&self, level: IsolationLevel) -> Result<Box<dyn Transaction>>;
+
+    /// Checks if a table exists
+    fn table_exists(&self, table_name: &str) -> Result<bool>;
+
+    /// Gets the schema for a table
+    ///
+    /// Returns an Arc to avoid cloning the schema on every access.
+    /// This is a critical optimization for hot paths like PK lookups.
+    fn get_table_schema(&self, table_name: &str) -> Result<CompactArc<Schema>>;
+
+    /// Gets the current schema epoch
+    ///
+    /// This is a monotonically increasing counter that increments on any
+    /// CREATE TABLE, ALTER TABLE, or DROP TABLE operation. Used for fast
+    /// cache invalidation without HashMap lookup (~1ns vs ~7ns).
+    fn schema_epoch(&self) -> u64;
+
+    /// The schema epoch of the last change to the table or view `name`,
+    /// lower case: its creation, a change of its columns or its drop
+    fn name_epoch(&self, name: &str) -> u64;
+
+    /// Lists all indexes for a table
+    ///
+    /// Returns a map from index name to index type string.
+    fn list_table_indexes(&self, table_name: &str) -> Result<KeyMap<String, String>>;
+
+    /// Gets all index objects for a table
+    fn get_all_indexes(&self, table_name: &str) -> Result<Vec<std::sync::Arc<dyn Index>>>;
+
+    /// Gets the current default isolation level
+    fn get_isolation_level(&self) -> IsolationLevel;
+
+    /// Creates a full backup snapshot of all tables to .bin files.
+    /// Backup files are stored in the snapshots/ directory.
+    /// The keep_snapshots config limits how many backup files are retained per table.
+    fn create_snapshot(&self) -> Result<()>;
+
+    /// Restores the database state from backup snapshots.
+    /// If timestamp is None, restores from the latest snapshot per table.
+    /// If timestamp is Some, restores from the snapshot with that specific timestamp.
+    /// This is a destructive operation that replaces all current data.
+    fn restore_snapshot(&self, _timestamp: Option<&str>) -> Result<String> {
+        Err(crate::core::Error::internal(
+            "restore_snapshot not supported by this engine",
+        ))
+    }
+
+    /// Runs the checkpoint cycle with force seal: seals ALL hot rows into volumes
+    /// regardless of threshold, then persists manifests, compacts, and truncates WAL.
+    /// Used by PRAGMA CHECKPOINT and close_engine where all data must be durable.
+    fn force_checkpoint_cycle(&self) -> Result<()>;
+
+    /// Record an index creation operation to WAL for persistence
+    ///
+    /// This should be called by the executor after creating an index to ensure
+    /// the index is recreated on recovery.
+    #[allow(clippy::too_many_arguments)]
+    fn record_create_index(
+        &self,
+        table_name: &str,
+        index_name: &str,
+        column_names: &[String],
+        is_unique: bool,
+        index_type: crate::core::IndexType,
+        hnsw_m: Option<u16>,
+        hnsw_ef_construction: Option<u16>,
+        hnsw_ef_search: Option<u16>,
+        hnsw_distance_metric: Option<u8>,
+    ) -> Result<()> {
+        // Default implementation does nothing (for in-memory engines)
+        let _ = (
+            table_name,
+            index_name,
+            column_names,
+            is_unique,
+            index_type,
+            hnsw_m,
+            hnsw_ef_construction,
+            hnsw_ef_search,
+            hnsw_distance_metric,
+        );
+        Ok(())
+    }
+
+    /// Record an index drop operation to WAL for persistence
+    fn record_drop_index(&self, table_name: &str, index_name: &str) -> Result<()> {
+        // Default implementation does nothing
+        let _ = (table_name, index_name);
+        Ok(())
+    }
+
+    /// Record ALTER TABLE ADD COLUMN operation to WAL for persistence, with
+    /// the default the existing rows took
+    fn record_alter_table_add_column(
+        &self,
+        table_name: &str,
+        column: &crate::core::SchemaColumn,
+        vector_dimensions: u16,
+    ) -> Result<()> {
+        // Default implementation does nothing (for in-memory engines)
+        let _ = (table_name, column, vector_dimensions);
+        Ok(())
+    }
+
+    /// Record ALTER TABLE DROP COLUMN operation to WAL for persistence
+    fn record_alter_table_drop_column(&self, table_name: &str, column_name: &str) -> Result<()> {
+        // Default implementation does nothing
+        let _ = (table_name, column_name);
+        Ok(())
+    }
+
+    /// Record ALTER TABLE RENAME COLUMN operation to WAL for persistence
+    fn record_alter_table_rename_column(
+        &self,
+        table_name: &str,
+        old_column_name: &str,
+        new_column_name: &str,
+    ) -> Result<()> {
+        // Default implementation does nothing
+        let _ = (table_name, old_column_name, new_column_name);
+        Ok(())
+    }
+
+    /// Record ALTER TABLE ... CLUSTER BY, the key as column indices
+    fn record_alter_table_cluster_by(&self, table_name: &str, key: &[usize]) -> Result<()> {
+        let _ = (table_name, key);
+        Ok(())
+    }
+
+    /// Record ALTER TABLE ... AUTO_INCREMENT, the next id it sets
+    fn record_alter_table_auto_increment(&self, table_name: &str, next: i64) -> Result<()> {
+        let _ = (table_name, next);
+        Ok(())
+    }
+
+    /// Record ALTER TABLE RENAME TO operation to WAL for persistence
+    fn record_alter_table_rename(&self, old_table_name: &str, new_table_name: &str) -> Result<()> {
+        // Default implementation does nothing
+        let _ = (old_table_name, new_table_name);
+        Ok(())
+    }
+
+    /// Record TRUNCATE TABLE operation to WAL for persistence
+    fn record_truncate_table(&self, table_name: &str) -> Result<()> {
+        // Default implementation does nothing (for in-memory engines)
+        let _ = table_name;
+        Ok(())
+    }
+
+    /// Fetch rows by IDs directly from storage without creating a full transaction.
+    ///
+    /// This is an optimization for EXISTS subquery evaluation where we only need
+    /// to check if rows exist and evaluate predicates. It avoids the ~2-5μs overhead
+    /// of creating a new transaction per EXISTS probe.
+    ///
+    /// The returned rows represent the latest committed state visible to any reader,
+    /// in the layout `token` names, or `SchemaChanged` once the table moved off it.
+    /// A commit publishing to the table during the read sends it through one
+    /// statement view, so the rows are one committed state; `ViewOvertaken`
+    /// when a truncate or a drop overtook that view.
+    fn fetch_rows_by_ids(
+        &self,
+        table_name: &str,
+        row_ids: &[i64],
+        token: LayoutToken,
+    ) -> Result<RowVec> {
+        // Default implementation: fall back to creating a transaction
+        // Concrete implementations can override for better performance
+        let _ = (table_name, row_ids, token);
+        Err(crate::core::Error::internal(
+            "fetch_rows_by_ids not supported by this engine",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Engine tests will be implemented when we have concrete implementations
+    // For now, just verify the trait compiles correctly
+
+    use super::*;
+
+    // Verify trait is object-safe
+    fn _assert_object_safe(_: &dyn Engine) {}
+}
