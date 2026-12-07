@@ -42,22 +42,6 @@ resolver = "2"
 name = "cpufeatures"
 path = "src/lib.rs"
 
-[[test]]
-name = "aarch64"
-path = "tests/aarch64.rs"
-
-[[test]]
-name = "loongarch64"
-path = "tests/loongarch64.rs"
-
-[[test]]
-name = "x86"
-path = "tests/x86.rs"
-
-[target.aarch64-linux-android.dependencies.libc]
-version = "0.2.155"
-default-features = false
-
 [target.'cfg(all(target_arch = "aarch64", target_os = "linux"))'.dependencies.libc]
 version = "0.2.155"
 default-features = false

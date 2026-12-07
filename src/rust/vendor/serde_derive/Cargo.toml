@@ -82,6 +82,3 @@ features = [
     "proc-macro",
 ]
 default-features = false
-
-[dev-dependencies.serde]
-version = "1"

@@ -54,8 +54,6 @@ features = [
 ]
 default-features = false
 
-[dev-dependencies]
-
 [lints.rust]
 missing_unsafe_on_extern = "warn"
 

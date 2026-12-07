@@ -52,6 +52,39 @@ if [ ! -d "src/rust/vendor" ]; then
   exit 1
 fi
 
+# --- recreate the cargo metadata a source tarball must not carry ---------
+#
+# CRAN does not accept hidden files in a package tarball, but cargo needs
+# src/rust/.cargo/config.toml to redirect crates.io to the vendored directory,
+# and one .cargo-checksum.json inside every vendored crate. Both are written
+# here from src/rust/vendor-checksums.txt, which tools/vendor-rust.py fills in
+# from Cargo.lock, and ./cleanup removes them again.
+
+mkdir -p src/rust/.cargo
+cat > src/rust/.cargo/config.toml <<'EOF'
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"
+EOF
+
+if [ ! -f src/rust/vendor-checksums.txt ]; then
+  echo "configure: src/rust/vendor-checksums.txt is missing; the package source is incomplete" >&2
+  exit 1
+fi
+
+while read -r crate checksum; do
+  case "$crate" in
+    ''|'#'*) continue ;;
+  esac
+  if [ ! -d "src/rust/vendor/$crate" ]; then
+    echo "configure: vendored crate '$crate' is missing; the package source is incomplete" >&2
+    exit 1
+  fi
+  printf '{"files":{},"package":"%s"}\n' "$checksum" > "src/rust/vendor/$crate/.cargo-checksum.json"
+done < src/rust/vendor-checksums.txt
+
 # --- platform specifics ----------------------------------------------------
 
 # Rust names a static library lib<name>.a everywhere except on MSVC targets,
@@ -81,12 +114,14 @@ esac
 # The Rust static library carries debug information that is of no use to R and
 # roughly doubles the size of the shared object, so it is dropped at link time.
 # The symbol table stays, which keeps R CMD check able to inspect the compiled
-# code. Set RSTOOLAP_STRIP_LDFLAGS to override (an empty value disables it).
+# code. Unreferenced sections are collected as well, which takes another tenth
+# off the shared object. Set RSTOOLAP_STRIP_LDFLAGS to override (an empty value
+# disables both).
 if [ -z "${RSTOOLAP_STRIP_LDFLAGS+set}" ]; then
   case "`uname -s`" in
-    Darwin) RSTOOLAP_STRIP_LDFLAGS="-Wl,-S" ;;
+    Darwin) RSTOOLAP_STRIP_LDFLAGS="-Wl,-S -Wl,-dead_strip" ;;
     MINGW*|MSYS*|CYGWIN*|Windows_NT) RSTOOLAP_STRIP_LDFLAGS="" ;;
-    *) RSTOOLAP_STRIP_LDFLAGS="-Wl,--strip-debug" ;;
+    *) RSTOOLAP_STRIP_LDFLAGS="-Wl,--strip-debug -Wl,--gc-sections" ;;
   esac
 fi
 

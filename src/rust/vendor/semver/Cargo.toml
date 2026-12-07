@@ -56,27 +56,6 @@ std = []
 name = "semver"
 path = "src/lib.rs"
 
-[[test]]
-name = "test_autotrait"
-path = "tests/test_autotrait.rs"
-
-[[test]]
-name = "test_identifier"
-path = "tests/test_identifier.rs"
-
-[[test]]
-name = "test_version"
-path = "tests/test_version.rs"
-
-[[test]]
-name = "test_version_req"
-path = "tests/test_version_req.rs"
-
-[[bench]]
-name = "parse"
-path = "benches/parse.rs"
-harness = false
-
 [dependencies.serde]
 version = "1.0.220"
 optional = true
@@ -86,8 +65,4 @@ package = "serde_core"
 [target."cfg(any())".dependencies.serde]
 version = "1.0.220"
 optional = true
-default-features = false
-
-[target."cfg(not(miri))".dev-dependencies.criterion]
-version = "0.8"
 default-features = false

@@ -34,6 +34,3 @@ std = []
 [lib]
 name = "lz4rip_core"
 path = "src/lib.rs"
-
-[dev-dependencies.proptest]
-version = "1.0.0"

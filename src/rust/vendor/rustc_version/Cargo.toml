@@ -33,12 +33,5 @@ repository = "https://github.com/djc/rustc-version-rs"
 name = "rustc_version"
 path = "src/lib.rs"
 
-[[test]]
-name = "all"
-path = "tests/all.rs"
-
 [dependencies.semver]
 version = "1.0"
-
-[dev-dependencies.doc-comment]
-version = "0.3"

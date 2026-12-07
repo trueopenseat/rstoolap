@@ -88,7 +88,7 @@ must_cast = []
 must_cast_extra = ["must_cast"]
 nightly_docs = []
 nightly_float = []
-nightly_portable_simd = ["rustversion"]
+nightly_portable_simd = []
 nightly_stdsimd = []
 pod_saturating = []
 track_caller = []
@@ -103,48 +103,8 @@ zeroable_unwind_fn = []
 name = "bytemuck"
 path = "src/lib.rs"
 
-[[test]]
-name = "array_tests"
-path = "tests/array_tests.rs"
-
-[[test]]
-name = "cast_slice_tests"
-path = "tests/cast_slice_tests.rs"
-
-[[test]]
-name = "checked_tests"
-path = "tests/checked_tests.rs"
-
-[[test]]
-name = "derive"
-path = "tests/derive.rs"
-
-[[test]]
-name = "doc_tests"
-path = "tests/doc_tests.rs"
-
-[[test]]
-name = "offset_of_tests"
-path = "tests/offset_of_tests.rs"
-
-[[test]]
-name = "std_tests"
-path = "tests/std_tests.rs"
-
-[[test]]
-name = "transparent"
-path = "tests/transparent.rs"
-
-[[test]]
-name = "wrapper_forgets"
-path = "tests/wrapper_forgets.rs"
-
 [dependencies.bytemuck_derive]
 version = "1.10.2"
-optional = true
-
-[dependencies.rustversion]
-version = "1.0.22"
 optional = true
 
 [lints.rust.unexpected_cfgs]

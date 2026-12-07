@@ -1,6 +1,0 @@
-# Configuration for `cargo audit` and the Security Audit workflow.
-# Every ignored advisory needs a reason and a date, and is revisited when
-# the dependency that pulls it in moves.
-
-[advisories]
-ignore = []

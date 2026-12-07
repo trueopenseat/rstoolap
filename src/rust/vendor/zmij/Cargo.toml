@@ -46,45 +46,6 @@ rustdoc-args = [
 name = "zmij"
 path = "src/lib.rs"
 
-[[test]]
-name = "exhaustive"
-path = "tests/exhaustive.rs"
-
-[[test]]
-name = "ryu_comparison"
-path = "tests/ryu_comparison.rs"
-
-[[test]]
-name = "test"
-path = "tests/test.rs"
-
-[[bench]]
-name = "bench"
-path = "benches/bench.rs"
-harness = false
-
 [dependencies.no-panic]
 version = "0.1.36"
 optional = true
-
-[dev-dependencies.num-bigint]
-version = "0.5"
-
-[dev-dependencies.num-integer]
-version = "0.1"
-
-[dev-dependencies.num_cpus]
-version = "1.8"
-
-[dev-dependencies.opt-level]
-version = "1"
-
-[dev-dependencies.rand]
-version = "0.10"
-
-[dev-dependencies.ryu]
-version = "1"
-
-[target."cfg(not(miri))".dev-dependencies.criterion]
-version = "0.8"
-default-features = false

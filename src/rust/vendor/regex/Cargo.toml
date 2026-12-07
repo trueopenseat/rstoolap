@@ -146,10 +146,6 @@ use_std = ["std"]
 name = "regex"
 path = "src/lib.rs"
 
-[[test]]
-name = "integration"
-path = "tests/lib.rs"
-
 [dependencies.aho-corasick]
 version = "1.0.0"
 optional = true
@@ -173,28 +169,6 @@ default-features = false
 [dependencies.regex-syntax]
 version = "0.8.12"
 default-features = false
-
-[dev-dependencies.anyhow]
-version = "1.0.69"
-
-[dev-dependencies.doc-comment]
-version = "0.3"
-
-[dev-dependencies.env_logger]
-version = "0.9.3"
-features = [
-    "atty",
-    "humantime",
-    "termcolor",
-]
-default-features = false
-
-[dev-dependencies.quickcheck]
-version = "1.0.3"
-default-features = false
-
-[dev-dependencies.regex-test]
-version = "0.1.0"
 
 [lints.rust.unexpected_cfgs]
 level = "allow"

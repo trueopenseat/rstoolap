@@ -55,26 +55,11 @@ pre-build = [
 [features]
 std = []
 sys_rng = ["dep:rand_core"]
-wasm_js = [
-    "dep:wasm-bindgen",
-    "dep:js-sys",
-]
+wasm_js = []
 
 [lib]
 name = "getrandom"
 path = "src/lib.rs"
-
-[[test]]
-name = "mod"
-path = "tests/mod.rs"
-
-[[test]]
-name = "sys_rng"
-path = "tests/sys_rng.rs"
-
-[[bench]]
-name = "buffer"
-path = "benches/buffer.rs"
 
 [dependencies.cfg-if]
 version = "1"
@@ -85,20 +70,6 @@ optional = true
 
 [target.'cfg(all(any(target_os = "linux", target_os = "android"), not(any(all(target_os = "linux", target_env = ""), getrandom_backend = "custom", getrandom_backend = "linux_raw", getrandom_backend = "rdrand", getrandom_backend = "rndr"))))'.dependencies.libc]
 version = "0.2.176"
-default-features = false
-
-[target.'cfg(all(target_family = "wasm", any(target_os = "unknown", target_os = "none")))'.dependencies.wasm-bindgen]
-version = "0.2.98"
-optional = true
-default-features = false
-
-[target.'cfg(all(target_family = "wasm", any(target_os = "unknown", target_os = "none"), target_feature = "atomics"))'.dependencies.js-sys]
-version = "0.3.77"
-optional = true
-default-features = false
-
-[target.'cfg(all(target_os = "uefi", getrandom_backend = "efi_rng"))'.dependencies.r-efi]
-version = "7"
 default-features = false
 
 [target.'cfg(any(target_os = "dragonfly", target_os = "freebsd", target_os = "hurd", target_os = "illumos", target_os = "cygwin", target_os = "nuttx", all(target_os = "horizon", target_arch = "arm")))'.dependencies.libc]
@@ -119,10 +90,6 @@ default-features = false
 
 [target.'cfg(target_os = "netbsd")'.dependencies.libc]
 version = "0.2.176"
-default-features = false
-
-[target.'cfg(target_os = "redox")'.dependencies.libc]
-version = "0.2.190"
 default-features = false
 
 [target.'cfg(target_os = "solaris")'.dependencies.libc]

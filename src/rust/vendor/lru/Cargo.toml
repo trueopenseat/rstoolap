@@ -54,9 +54,3 @@ features = [
 ]
 optional = true
 default-features = false
-
-[dev-dependencies.scoped_threadpool]
-version = "0.1.*"
-
-[dev-dependencies.stats_alloc]
-version = "0.1.*"

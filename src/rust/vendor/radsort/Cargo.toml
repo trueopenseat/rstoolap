@@ -41,8 +41,4 @@ repository = "https://github.com/jakubvaltar/radsort"
 name = "radsort"
 path = "src/lib.rs"
 
-[[test]]
-name = "integration_tests"
-path = "tests/integration_tests.rs"
-
 [dependencies]

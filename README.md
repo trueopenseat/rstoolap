@@ -92,6 +92,23 @@ then character.
 - There is no binary column type. Store binary data as `TEXT` or `JSON`.
 - Nested transactions are not supported.
 
+## Vendored sources
+
+`src/rust` holds the Stoolap engine and its dependencies as Rust source, so
+that installing needs neither a network connection nor a system library. The
+tree is a `cargo vendor` snapshot that `tools/vendor-rust.py` prunes: crates
+that are only reachable through dev-dependencies, or through targets R is never
+built for (wasm, wasi, uefi, haiku, android and the like), are dropped, together
+with their tests, benches, examples and documentation, and with the parts of
+`windows-sys` that nothing asks for. Every vendored crate keeps its own licence
+file.
+
+Cargo needs two kinds of hidden file that a package tarball should not carry: a
+`.cargo/config.toml` that points crates.io at `src/rust/vendor`, and one
+`.cargo-checksum.json` per vendored crate. `./configure` writes both when the
+package is installed, from `src/rust/vendor-checksums.txt`, and `./cleanup`
+removes them again.
+
 ## Licence
 
 `rstoolap` is licensed under the Apache License (>= 2.0), the licence of

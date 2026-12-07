@@ -1,5 +1,7 @@
 ^src/rust/target$
 ^src/rust/\.cargo-home$
+^src/rust/\.cargo$
+\.cargo-checksum\.json$
 ^src/Makevars$
 ^src/.*\.o$
 ^src/.*\.so$

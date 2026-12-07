@@ -53,7 +53,7 @@ default = [
     "std",
     "perf-literal",
 ]
-logging = ["dep:log"]
+logging = []
 perf-literal = ["dep:memchr"]
 std = ["memchr?/std"]
 
@@ -61,17 +61,10 @@ std = ["memchr?/std"]
 name = "aho_corasick"
 path = "src/lib.rs"
 
-[dependencies.log]
-version = "0.4.17"
-optional = true
-
 [dependencies.memchr]
 version = "2.4.0"
 optional = true
 default-features = false
-
-[dev-dependencies.doc-comment]
-version = "0.3.3"
 
 [profile.bench]
 debug = 2

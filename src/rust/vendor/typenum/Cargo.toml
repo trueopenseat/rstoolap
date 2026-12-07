@@ -65,10 +65,6 @@ strict = []
 name = "typenum"
 path = "src/lib.rs"
 
-[[test]]
-name = "generated"
-path = "tests/generated.rs"
-
 [dependencies.scale-info]
 version = "1.0"
 optional = true

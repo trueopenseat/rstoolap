@@ -61,45 +61,5 @@ span-locations = []
 name = "proc_macro2"
 path = "src/lib.rs"
 
-[[test]]
-name = "comments"
-path = "tests/comments.rs"
-
-[[test]]
-name = "features"
-path = "tests/features.rs"
-
-[[test]]
-name = "marker"
-path = "tests/marker.rs"
-
-[[test]]
-name = "test"
-path = "tests/test.rs"
-
-[[test]]
-name = "test_fmt"
-path = "tests/test_fmt.rs"
-
-[[test]]
-name = "test_size"
-path = "tests/test_size.rs"
-
 [dependencies.unicode-ident]
 version = "1.0"
-
-[dev-dependencies.flate2]
-version = "1.0"
-
-[dev-dependencies.quote]
-version = "1.0"
-default-features = false
-
-[dev-dependencies.rayon]
-version = "1.0"
-
-[dev-dependencies.rustversion]
-version = "1"
-
-[dev-dependencies.tar]
-version = "0.4"

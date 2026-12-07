@@ -40,13 +40,6 @@ repository = "https://github.com/zowens/crc32c"
 name = "crc32c"
 path = "src/lib.rs"
 
-[dev-dependencies.criterion]
-version = "0.8"
-
-[dev-dependencies.rand]
-version = "0.9"
-features = ["alloc"]
-
 [build-dependencies.rustc_version]
 version = "0.4"
 

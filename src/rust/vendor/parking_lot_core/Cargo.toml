@@ -62,9 +62,6 @@ optional = true
 [dependencies.smallvec]
 version = "1.6.1"
 
-[target.'cfg(target_os = "redox")'.dependencies.redox_syscall]
-version = "0.5"
-
 [target."cfg(unix)".dependencies.libc]
 version = "0.2.95"
 
