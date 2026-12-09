@@ -28,11 +28,12 @@ stoolap_dsn <- function(dbname,
   if (grepl("^(memory|file)://", dbname)) {
     dsn <- dbname
   } else {
+    # The engine takes everything after "file://" as the path, so the path is
+    # appended as it stands: on Unix it already starts with a slash, giving
+    # file:///tmp/x, and on Windows it starts with a drive letter, giving
+    # file://C:/x. A slash in front of the drive letter would make Windows
+    # reject the path.
     path <- normalizePath(dbname, mustWork = FALSE, winslash = "/")
-    if (!startsWith(path, "/")) {
-      # A Windows drive letter: file:///C:/path
-      path <- paste0("/", path)
-    }
     dsn <- paste0("file://", path)
   }
 
