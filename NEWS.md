@@ -15,6 +15,6 @@
   install time.
 
 * The vendored tree is pruned for distribution: crates that only dev-dependencies
-  or targets R is never built for reach are gone, as are tests, benches,
+  or targets R is never built for could reach are gone, as are tests, benches,
   examples and documentation. `./configure` recreates the cargo metadata that a
   source tarball must not carry.

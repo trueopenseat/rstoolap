@@ -1,8 +1,8 @@
 #' The Stoolap result set
 #'
-#' The result of code{link[DBI]{dbSendQuery}()} or
-#' code{link[DBI]{dbSendStatement}()}. Stoolap hands the whole result to the
-#' package when the statement is sent, so code{dbFetch()} never touches the
+#' The result of \code{\link[DBI]{dbSendQuery}()} or
+#' \code{\link[DBI]{dbSendStatement}()}. Stoolap hands the whole result to the
+#' package when the statement is sent, so \code{dbFetch()} never touches the
 #' database again.
 #'
 #' @keywords internal

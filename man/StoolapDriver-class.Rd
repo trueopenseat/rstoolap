@@ -39,10 +39,10 @@ Stoolap()
 \item{drv}{An object that inherits from \link[DBI:DBIDriver-class]{DBI::DBIDriver},
 or an existing \link[DBI:DBIConnection-class]{DBI::DBIConnection} object (in order to clone an existing connection).}
 
-\item{dbname}{The database to open. code{":memory:"} (the default) and
-code{"memory://"} open a private in-memory database; any other value is
+\item{dbname}{The database to open. \code{":memory:"} (the default) and
+\code{"memory://"} open a private in-memory database; any other value is
 a file path, or a full Stoolap DSN such as
-code{"file:///tmp/example?sync_mode=full"}.}
+\code{"file:///tmp/example?sync_mode=full"}.}
 
 \item{...}{Authentication arguments needed by the DBMS instance;
 these typically include \code{user}, \code{password}, \code{host}, \code{port}, \code{dbname}, etc.
@@ -59,18 +59,18 @@ i.e. \link[DBI:DBIDriver-class]{DBIDriver}, \link[DBI:DBIConnection-class]{DBICo
 \item{obj}{An R object whose SQL type we want to determine.}
 }
 \description{
-Stoolap is an embedded SQL database written in Rust. code{Stoolap()} returns
-a pkg{DBI} driver that opens an in-memory or a file-backed database.
+Stoolap is an embedded SQL database written in Rust. \code{Stoolap()} returns
+a \pkg{DBI} driver that opens an in-memory or a file-backed database.
 }
 \section{Connection arguments}{
 
-code{dbConnect()} takes code{dbname} plus the following:
-describe{
-item{code{bigint}}{How a 64-bit integer that does not fit in a 32-bit R
-integer is returned: code{"integer64"} (the default, a pkg{bit64}
-code{integer64}), code{"numeric"} or code{"character"}.}
-item{code{sync_mode}, code{compression}, code{wal_flush_trigger},
-code{checkpoint_interval}}{Passed through to a file database as the
+\code{dbConnect()} takes \code{dbname} plus the following:
+\describe{
+\item{\code{bigint}}{How a 64-bit integer that does not fit in a 32-bit R
+integer is returned: \code{"integer64"} (the default, a \pkg{bit64}
+\code{integer64}), \code{"numeric"} or \code{"character"}.}
+\item{\code{sync_mode}, \code{compression}, \code{wal_flush_trigger},
+\code{checkpoint_interval}}{Passed through to a file database as the
 query parameters of the same name.}
 }
 }

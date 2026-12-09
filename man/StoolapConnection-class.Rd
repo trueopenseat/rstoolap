@@ -88,8 +88,8 @@ i.e. \link[DBI:DBIDriver-class]{DBIDriver}, \link[DBI:DBIConnection-class]{DBICo
 
 \item{statement}{a character string containing SQL.}
 
-\item{params}{A list of values bound to the code{?} placeholders of
-code{statement}, in order.}
+\item{params}{A list of values bound to the \code{?} placeholders of
+\code{statement}, in order.}
 
 \item{name}{The table name, passed on to \code{\link[DBI:dbQuoteIdentifier]{dbQuoteIdentifier()}}.
 Options are:
@@ -107,20 +107,20 @@ e.g. \code{SQL('"my_schema"."table_name"')}
 
 \item{append}{Insert into an existing table instead of creating one.}
 
-\item{row.names}{code{NA} (the default) adds a code{row_names} column only
+\item{row.names}{\code{NA} (the default) adds a \code{row_names} column only
 when the data frame has non-automatic row names.}
 
 \item{field.types}{A named character vector of SQL types, one per column.}
 
 \item{temporary}{Ignored: Stoolap has no temporary tables.}
 
-\item{isolation}{code{"read_committed"} (the default) or
-code{"snapshot"}.}
+\item{isolation}{\code{"read_committed"} (the default) or
+\code{"snapshot"}.}
 
 \item{x}{A character vector to quote as string.}
 }
 \description{
 A connection to a Stoolap database, opened by
-code{link[DBI]{dbConnect}(Stoolap(), ...)}.
+\code{\link[DBI]{dbConnect}(Stoolap(), ...)}.
 }
 \keyword{internal}

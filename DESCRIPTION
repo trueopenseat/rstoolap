@@ -1,16 +1,16 @@
 Package: rstoolap
-Title: DBI Interface to the Stoolap Embedded SQL Database
+Title: DBI Interface to the 'Stoolap' Embedded SQL Database
 Version: 0.1.0
 Authors@R: c(
     person(given = "trueseat", email = "trueseat@proton.me", role = c("aut", "cre"))
   )
-Description: Stoolap is an embedded SQL database written in Rust, with
+Description: 'Stoolap' is an embedded SQL database written in Rust, with
     multi-version concurrency control, indexes and a columnar store. This
-    package is a 'DBI' backend for it, so a Stoolap database can be queried
-    from R with 'DBI' and 'dbplyr'. The Stoolap engine, written by the Stoolap
-    Contributors and distributed under the Apache License, is vendored as Rust
-    source and built when the package is installed, so no server and no system
-    library are needed.
+    package is a 'DBI' backend for it, so a 'Stoolap' database can be queried
+    from R with 'DBI' and 'dbplyr'. The engine is written by the
+    'Stoolap' Contributors and distributed under the Apache License, and is
+    included as Rust source that is built when the package is installed, so
+    no server and no system library are needed.
 License: Apache License (>= 2.0)
 URL: https://github.com/trueopenseat/rstoolap
 BugReports: https://github.com/trueopenseat/rstoolap/issues

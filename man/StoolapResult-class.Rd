@@ -52,9 +52,9 @@ with one element/column per query parameter.
 For \code{dbBindArrow()}, values as a nanoarrow stream, with one column per query parameter.}
 }
 \description{
-The result of code{link[DBI]{dbSendQuery}()} or
-code{link[DBI]{dbSendStatement}()}. Stoolap hands the whole result to the
-package when the statement is sent, so code{dbFetch()} never touches the
+The result of \code{\link[DBI]{dbSendQuery}()} or
+\code{\link[DBI]{dbSendStatement}()}. Stoolap hands the whole result to the
+package when the statement is sent, so \code{dbFetch()} never touches the
 database again.
 }
 \keyword{internal}

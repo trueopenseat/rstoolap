@@ -7,10 +7,10 @@
 stoolap_in_transaction(conn)
 }
 \arguments{
-\item{conn}{A code{linkS4class{StoolapConnection}}.}
+\item{conn}{A \code{\linkS4class{StoolapConnection}}.}
 }
 \value{
-code{TRUE} when a transaction is open.
+\code{TRUE} when a transaction is open.
 }
 \description{
 Whether a transaction is open

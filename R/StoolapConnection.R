@@ -1,7 +1,7 @@
 #' The Stoolap connection
 #'
 #' A connection to a Stoolap database, opened by
-#' code{link[DBI]{dbConnect}(Stoolap(), ...)}.
+#' \code{\link[DBI]{dbConnect}(Stoolap(), ...)}.
 #'
 #' @keywords internal
 #' @export
@@ -54,8 +54,8 @@ setMethod("dbGetInfo", "StoolapConnection", function(dbObj, ...) {
 
 #' @rdname StoolapConnection-class
 #' @inheritParams DBI::dbSendQuery
-#' @param params A list of values bound to the code{?} placeholders of
-#'   code{statement}, in order.
+#' @param params A list of values bound to the \code{?} placeholders of
+#'   \code{statement}, in order.
 #' @export
 setMethod(
   "dbSendQuery", signature("StoolapConnection", "character"),
@@ -191,7 +191,7 @@ setMethod(
 #' @inheritParams DBI::dbWriteTable
 #' @param overwrite Drop an existing table of that name first.
 #' @param append Insert into an existing table instead of creating one.
-#' @param row.names code{NA} (the default) adds a code{row_names} column only
+#' @param row.names \code{NA} (the default) adds a \code{row_names} column only
 #'   when the data frame has non-automatic row names.
 #' @param field.types A named character vector of SQL types, one per column.
 #' @param temporary Ignored: Stoolap has no temporary tables.
@@ -267,8 +267,8 @@ append_rows <- function(conn, name, cols) {
 
 #' @rdname StoolapConnection-class
 #' @inheritParams DBI::dbBegin
-#' @param isolation code{"read_committed"} (the default) or
-#'   code{"snapshot"}.
+#' @param isolation \code{"read_committed"} (the default) or
+#'   \code{"snapshot"}.
 #' @export
 setMethod(
   "dbBegin", "StoolapConnection",
@@ -300,8 +300,8 @@ setMethod("dbRollback", "StoolapConnection", function(conn, ...) {
 
 #' Whether a transaction is open
 #'
-#' @param conn A code{linkS4class{StoolapConnection}}.
-#' @return code{TRUE} when a transaction is open.
+#' @param conn A \code{\linkS4class{StoolapConnection}}.
+#' @return \code{TRUE} when a transaction is open.
 #' @export
 stoolap_in_transaction <- function(conn) {
   .Call(C_in_transaction, conn@ptr)
