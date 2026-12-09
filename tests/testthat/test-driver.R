@@ -56,6 +56,10 @@ test_that("a file DSN with options is passed through", {
 test_that("a file path becomes a DSN the engine can open", {
   path <- tempfile(fileext = ".db")
   on.exit(unlink(path, recursive = TRUE), add = TRUE)
+  # Taken before the connection: once the engine has created the directory,
+  # normalizePath() also resolves symlinks, as on macOS.
+  expected <- normalizePath(path, mustWork = FALSE, winslash = "/")
+
   con <- dbConnect(Stoolap(), path)
   on.exit(dbDisconnect(con), add = TRUE)
 
@@ -63,10 +67,7 @@ test_that("a file path becomes a DSN the engine can open", {
   # drive letter must not be preceded by a slash.
   dsn <- dbGetInfo(con)$dsn
   expect_true(startsWith(dsn, "file://"))
-  expect_identical(
-    substring(dsn, 8L),
-    normalizePath(path, mustWork = FALSE, winslash = "/")
-  )
+  expect_identical(substring(dsn, 8L), expected)
 })
 
 test_that("dbDataType maps R types to Stoolap types", {
