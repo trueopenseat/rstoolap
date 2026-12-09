@@ -107,16 +107,29 @@ if [ ! -f src/rust/vendor-checksums.txt ]; then
   exit 1
 fi
 
+# A checkout with CRLF line endings (git on Windows) would leave a carriage
+# return at the end of every checksum, and cargo refuses to parse the
+# .cargo-checksum.json that results, so the carriage returns go first.
+vendor_checksums=`tr -d '\r' < src/rust/vendor-checksums.txt`
+
 while read -r crate checksum; do
   case "$crate" in
     ''|'#'*) continue ;;
+  esac
+  case "$checksum" in
+    *[!0-9a-f]*|"")
+      echo "configure: malformed checksum '$checksum' for crate '$crate' in src/rust/vendor-checksums.txt" >&2
+      exit 1
+      ;;
   esac
   if [ ! -d "src/rust/vendor/$crate" ]; then
     echo "configure: vendored crate '$crate' is missing; the package source is incomplete" >&2
     exit 1
   fi
   printf '{"files":{},"package":"%s"}\n' "$checksum" > "src/rust/vendor/$crate/.cargo-checksum.json"
-done < src/rust/vendor-checksums.txt
+done <<EOF
+$vendor_checksums
+EOF
 
 # --- platform specifics ----------------------------------------------------
 

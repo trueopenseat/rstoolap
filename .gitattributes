@@ -1,0 +1,5 @@
+# Check everything out with LF line endings. R CMD build repairs the shell
+# scripts and make files it knows about, but ./configure also reads
+# src/rust/vendor-checksums.txt and the vendored Rust sources itself, and a
+# carriage return in the checksum makes cargo reject the metadata it writes.
+* text=auto eol=lf
