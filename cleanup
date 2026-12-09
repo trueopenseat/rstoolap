@@ -1,7 +1,7 @@
 #!/bin/sh
 # Remove the files the build creates inside the package directory.
 rm -rf src/rust/target src/rust/.cargo-home src/rust/.cargo
-rm -f src/Makevars src/*.o src/*.so src/*.dylib src/*.dll
+rm -f src/Makevars src/*.o src/*.so src/*.dylib src/*.dll src/symbols.rds
 # The checksum files are written by ./configure from src/rust/vendor-checksums.txt
 # and must not end up in a source tarball.
 find src/rust/vendor -name '.cargo-checksum.json' -exec rm -f {} + 2>/dev/null || true

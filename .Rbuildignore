@@ -3,6 +3,7 @@
 ^src/rust/\.cargo$
 \.cargo-checksum\.json$
 ^src/Makevars$
+^src/symbols\.rds$
 ^src/.*\.o$
 ^src/.*\.so$
 ^src/.*\.dylib$
